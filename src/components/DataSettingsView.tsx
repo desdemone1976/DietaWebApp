@@ -1,0 +1,282 @@
+import { useRef, useState } from 'react';
+import { Check, Copy, Database, Download, FileJson, Upload } from 'lucide-react';
+import type { AppState } from '../types/diet.ts';
+import { PWAInstallButton } from './PWAInstallButton.tsx';
+
+interface DataSettingsViewProps {
+  state: AppState;
+  onImportJson: (parsed: unknown) => Promise<void>;
+}
+
+const CHATGPT_PROMPT = `Trasforma la mia dieta in un file JSON valido in italiano con questa struttura esatta (restituisci solo il JSON):
+{
+  "piano": {
+    "nome": "Nome del piano",
+    "descrizione": "Obiettivo breve",
+    "target_kcal": 1950,
+    "target_proteine": 135,
+    "target_carboidrati": 205,
+    "target_grassi": 64,
+    "peso_obiettivo": 74
+  },
+  "giorni": [
+    {
+      "giorno": "Lunedì",
+      "note": "Es. Allenamento",
+      "pasti": [
+        {
+          "tipo": "Pranzo",
+          "titolo": "Pollo e riso basmati",
+          "orario": "13:15",
+          "note": "Olio a crudo",
+          "alimenti": [
+            {
+              "nome": "Petto di pollo",
+              "categoria": "Carne e Pesce",
+              "quantita": 160,
+              "unita": "g",
+              "kcal": 176,
+              "proteine": 36.8,
+              "carboidrati": 0,
+              "grassi": 2.2,
+              "alternative": [
+                {
+                  "nome": "Fesa di tacchino",
+                  "categoria": "Carne e Pesce",
+                  "quantita": 160,
+                  "unita": "g",
+                  "kcal": 171,
+                  "proteine": 37.5,
+                  "carboidrati": 0,
+                  "grassi": 1.9
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "ricette": [
+    {
+      "titolo": "Nome ricetta",
+      "tipo": "Pranzo",
+      "tempo_minuti": 20,
+      "difficolta": "Facile",
+      "porzioni": 1,
+      "kcal": 500,
+      "proteine": 35,
+      "carboidrati": 55,
+      "grassi": 14,
+      "descrizione": "Breve descrizione",
+      "ingredienti": [
+        { "nome": "Petto di pollo", "quantita": 160, "unita": "g", "categoria": "Carne e Pesce" }
+      ],
+      "procedimento": ["Passaggio 1", "Passaggio 2"]
+    }
+  ]
+}`;
+
+export function DataSettingsView({ state, onImportJson }: DataSettingsViewProps) {
+  const fileRef = useRef<HTMLInputElement | null>(null);
+  const [jsonText, setJsonText] = useState('');
+  const [importing, setImporting] = useState(false);
+  const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [copiedPrompt, setCopiedPrompt] = useState(false);
+
+  const runImport = async (raw: string) => {
+    setFeedback(null);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      setFeedback({ type: 'err', text: 'Il testo non è un JSON valido. Controlla parentesi e virgole.' });
+      return;
+    }
+
+    setImporting(true);
+    try {
+      await onImportJson(parsed);
+      setJsonText('');
+      setFeedback({ type: 'ok', text: 'Piano alimentare importato correttamente e salvato.' });
+    } catch (err) {
+      setFeedback({ type: 'err', text: (err as Error).message || 'Errore durante l’importazione.' });
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const content = await file.text();
+    setJsonText(content);
+    await runImport(content);
+    e.target.value = '';
+  };
+
+  const handleCopyPrompt = async () => {
+    try {
+      await navigator.clipboard.writeText(CHATGPT_PROMPT);
+      setCopiedPrompt(true);
+      setTimeout(() => setCopiedPrompt(false), 2500);
+    } catch {
+      // clipboard API fallback ignored cleanly
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <p className="text-xs text-[#5A655E]">
+          Importazione ChatGPT, backup JSON, PWA e Synology NAS
+        </p>
+        <h1 className="mt-1 text-3xl sm:text-4xl font-semibold tracking-tight text-[#151A17]">
+          Dati e installazione
+        </h1>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        {/* Left: JSON Import */}
+        <section className="lg:col-span-7 rounded-2xl bg-white border border-[#E6E9E6] p-5 sm:p-6 space-y-5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h2 className="text-xl font-semibold text-[#151A17]">Importa piano JSON</h2>
+              <p className="mt-1 text-sm text-[#5A655E]">
+                Carica il file esportato da ChatGPT oppure incolla il testo qui sotto. Supporta anche chiavi in inglese o italiano.
+              </p>
+            </div>
+            <input
+              ref={fileRef}
+              type="file"
+              accept="application/json,.json"
+              onChange={handleFileChange}
+              className="hidden"
+            />
+            <button
+              type="button"
+              disabled={importing}
+              onClick={() => fileRef.current?.click()}
+              className="inline-flex items-center justify-center gap-2 rounded-lg bg-[#1F6F4E] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#185A3F] cursor-pointer min-h-[44px] whitespace-nowrap shrink-0"
+            >
+              <Upload className="w-4 h-4" />
+              <span>Carica file .json</span>
+            </button>
+          </div>
+
+          <label className="block space-y-1.5">
+            <span className="text-xs font-medium text-[#5A655E]">Oppure incolla il JSON</span>
+            <textarea
+              rows={9}
+              value={jsonText}
+              onChange={(e) => setJsonText(e.target.value)}
+              placeholder='{ "piano": { "nome": "..." }, "giorni": [ ... ] }'
+              className="w-full rounded-xl border border-[#DCE1DD] p-3.5 font-mono text-xs text-[#151A17] focus:outline-none focus:border-[#1F6F4E]"
+            />
+          </label>
+
+          {feedback && (
+            <div
+              className={`rounded-xl px-4 py-3 text-sm border ${
+                feedback.type === 'ok'
+                  ? 'bg-[#EAF3EE] border-[#BFD6C9] text-[#185A3F]'
+                  : 'bg-[#FEF2F2] border-[#FECACA] text-[#991B1B]'
+              }`}
+            >
+              {feedback.text}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              disabled={importing || !jsonText.trim()}
+              onClick={() => runImport(jsonText)}
+              className="min-h-[44px] px-5 rounded-lg bg-[#151A17] text-white text-sm font-medium hover:bg-[#27302B] disabled:opacity-40 cursor-pointer"
+            >
+              {importing ? 'Importazione...' : 'Importa testo JSON'}
+            </button>
+
+            <a
+              href="/api/export"
+              download="tavola-piano-dieta.json"
+              className="min-h-[44px] px-4 rounded-lg border border-[#DCE1DD] bg-white text-sm font-medium text-[#151A17] hover:bg-[#F1F4F2] inline-flex items-center gap-2"
+            >
+              <Download className="w-4 h-4 text-[#1F6F4E]" />
+              <span>Esporta backup JSON</span>
+            </a>
+          </div>
+        </section>
+
+        {/* Right: PWA + Synology MariaDB */}
+        <div className="lg:col-span-5 space-y-6">
+          <section className="rounded-2xl bg-white border border-[#E6E9E6] p-5 sm:p-6 space-y-3">
+            <h2 className="text-xl font-semibold text-[#151A17]">App su cellulare (PWA)</h2>
+            <p className="text-sm text-[#5A655E] leading-relaxed">
+              Installa Tavola nella schermata Home di iPhone o Android per consultare pasti, ricette e lista della spesa a schermo intero e anche offline.
+            </p>
+            <div className="pt-1">
+              <PWAInstallButton />
+            </div>
+          </section>
+
+          <section className="rounded-2xl bg-white border border-[#E6E9E6] p-5 sm:p-6 space-y-4">
+            <div className="flex items-start gap-3">
+              <Database className="w-5 h-5 text-[#1F6F4E] mt-0.5 shrink-0" />
+              <div>
+                <h2 className="text-xl font-semibold text-[#151A17]">Synology NAS e MariaDB</h2>
+                <p className="mt-1 text-sm text-[#5A655E] leading-relaxed">
+                  {state.storageMode === 'mariadb'
+                    ? 'Archivio attivo: database MariaDB configurato sul server.'
+                    : 'In questa anteprima i dati sono salvati sull’archivio locale del server. Quando pubblichi il container sul tuo Synology NAS, imposta le variabili DB_HOST, DB_USER, DB_PASSWORD e DB_NAME nel file .env.'}
+                </p>
+              </div>
+            </div>
+
+            <div className="rounded-xl bg-[#F7F8F7] border border-[#E6E9E6] p-4 font-mono text-xs text-[#151A17] space-y-1">
+              <div>DB_HOST=192.168.1.10</div>
+              <div>DB_PORT=3306</div>
+              <div>DB_NAME=tavola_dieta</div>
+              <div>DB_USER=tavola_user</div>
+              <div>DB_PASSWORD=••••••••</div>
+            </div>
+
+            <div className="flex flex-wrap gap-3">
+              <a
+                href="/api/schema-sql"
+                download="schema.sql"
+                className="min-h-[44px] px-4 rounded-lg border border-[#DCE1DD] bg-white text-sm font-medium text-[#151A17] hover:bg-[#F1F4F2] inline-flex items-center gap-2"
+              >
+                <FileJson className="w-4 h-4 text-[#1F6F4E]" />
+                <span>Scarica schema.sql MariaDB</span>
+              </a>
+            </div>
+          </section>
+        </div>
+      </div>
+
+      {/* ChatGPT Prompt helper */}
+      <section className="rounded-2xl bg-white border border-[#E6E9E6] p-5 sm:p-6 space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h2 className="text-xl font-semibold text-[#151A17]">Prompt pronto per ChatGPT</h2>
+            <p className="mt-1 text-sm text-[#5A655E]">
+              Incollalo in chat insieme alla tua dieta attuale per ottenere subito il JSON compatibile con alternative e ricette.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={handleCopyPrompt}
+            className="min-h-[44px] px-4 rounded-lg border border-[#DCE1DD] bg-white text-sm font-medium text-[#151A17] hover:bg-[#F1F4F2] inline-flex items-center gap-2 cursor-pointer whitespace-nowrap shrink-0"
+          >
+            {copiedPrompt ? <Check className="w-4 h-4 text-[#1F6F4E]" /> : <Copy className="w-4 h-4" />}
+            <span>{copiedPrompt ? 'Copiato' : 'Copia prompt'}</span>
+          </button>
+        </div>
+        <pre className="rounded-xl bg-[#F7F8F7] border border-[#E6E9E6] p-4 font-mono text-xs text-[#151A17] overflow-x-auto max-h-60 leading-relaxed">
+          {CHATGPT_PROMPT}
+        </pre>
+      </section>
+    </div>
+  );
+}

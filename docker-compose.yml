@@ -1,0 +1,22 @@
+services:
+  tavola:
+    build: .
+    container_name: tavola-dieta
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      APP_URL: ${APP_URL:-http://localhost:3000}
+      # Connessione al MariaDB residente sul tuo Synology NAS
+      # Usa l'IP LAN del NAS (es. 192.168.1.10) o host.docker.internal
+      DB_HOST: ${DB_HOST}
+      DB_PORT: ${DB_PORT:-3306}
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME:-tavola_dieta}
+      # Chiave opzionale per le funzioni AI (alternative, ricette AI, ricerca web ed estrazione link/video)
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+    volumes:
+      - ./data:/app/data

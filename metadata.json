@@ -1,0 +1,6 @@
+{
+  "name": "Tavola",
+  "description": "Gestione personale della dieta con import JSON, sostituzioni alimenti, ricette con foto, lista della spesa settimanale e monitoraggio peso su Synology NAS e MariaDB.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
