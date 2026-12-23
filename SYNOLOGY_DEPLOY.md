@@ -7,6 +7,7 @@ Questa guida spiega passo passo come portare **Tavola** sul tuo Synology NAS (DS
 1. **Dati della dieta**: nell'app attuale apri **Dati → Esporta JSON** e salva il file `tavola-piano-dieta.json` (potrai reimportarlo sul NAS appena avviata l'app).
 2. **Codice sorgente**: scarica il progetto (ZIP o sincronizzazione GitHub) ed estrailo in una cartella sul NAS, ad esempio `/volume1/docker/tavola`.
    - Assicurati che nella cartella siano presenti `Dockerfile`, `docker-compose.yml`, `package.json`, `server.ts`, `server/`, `src/`, `public/` e `database/schema.sql`.
+   - Crea anche una cartella vuota chiamata **`data`** dentro `/volume1/docker/tavola` (richiesta da Container Manager per il volume `./data:/app/data`).
    - Non serve copiare `node_modules/` o `dist/` (vengono creati dal container).
 
 ## 2. Preparare MariaDB 10 sul Synology NAS
