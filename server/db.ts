@@ -4,6 +4,7 @@ import path from 'node:path';
 import mysql from 'mysql2/promise';
 import type {
   AppState,
+  AppUser,
   BodyMeasurement,
   CustomShoppingItem,
   DietDay,
@@ -28,7 +29,23 @@ import type { ParsedImportBundle } from './importParser.ts';
 import { buildSampleState } from './sampleData.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
-const STORE_PATH = path.resolve(DATA_DIR, 'tavola-store.json');
+const DEFAULT_USER_ID = 'default';
+const DEFAULT_USER_NAME = 'Profilo principale';
+const DEFAULT_STORE_PATH = path.resolve(DATA_DIR, 'tavola-store.json');
+const USERS_STORE_PATH = path.resolve(DATA_DIR, 'users.json');
+const USER_ID_PATTERN = /^[a-zA-Z0-9_-]{1,48}$/;
+
+interface StoredUserRecord {
+  id: string;
+  name: string;
+  pinHash: string | null;
+  createdAt: string;
+}
+
+interface UsersStoreFile {
+  users: StoredUserRecord[];
+  sessions: Record<string, string>;
+}
 
 let mariaPool: mysql.Pool | null = null;
 let mariaInitPromise: Promise<boolean> | null = null;
@@ -37,9 +54,167 @@ function hasMariaConfig(): boolean {
   return Boolean(process.env.DB_HOST && process.env.DB_USER && process.env.DB_NAME);
 }
 
+export function isValidUserId(raw: unknown): raw is string {
+  return typeof raw === 'string' && USER_ID_PATTERN.test(raw);
+}
+
+function assertValidUserId(userId: string): string {
+  if (!isValidUserId(userId)) {
+    throw new Error('Identificativo profilo non valido.');
+  }
+  return userId;
+}
+
+function resolveUserStorePath(userId: string): string {
+  const safeId = assertValidUserId(userId);
+  const fileName = safeId === DEFAULT_USER_ID ? 'tavola-store.json' : `tavola-store-${safeId}.json`;
+  const resolved = path.resolve(DATA_DIR, fileName);
+  if (!resolved.startsWith(DATA_DIR + path.sep)) {
+    throw new Error('Percorso archivio non valido.');
+  }
+  return resolved;
+}
+
+function toPublicUser(record: StoredUserRecord): AppUser {
+  return {
+    id: record.id,
+    name: record.name,
+    hasPin: Boolean(record.pinHash),
+    createdAt: record.createdAt,
+  };
+}
+
 function normalizeDateKey(raw?: string): string {
   if (raw && /^\d{4}-\d{2}-\d{2}$/.test(raw)) return raw;
   return new Date().toISOString().slice(0, 10);
+}
+
+function hashPin(pin: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(pin, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+function verifyPin(pin: string, storedHash: string): boolean {
+  const parts = storedHash.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, expectedHex] = parts;
+  if (!salt || !expectedHex) return false;
+  try {
+    const derived = crypto.scryptSync(pin, salt, 64);
+    const expected = Buffer.from(expectedHex, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+function hashToken(rawToken: string): string {
+  return crypto.createHash('sha256').update(rawToken).digest('hex');
+}
+
+function createSessionToken(): { raw: string; hash: string } {
+  const raw = crypto.randomBytes(32).toString('hex');
+  return { raw, hash: hashToken(raw) };
+}
+
+function makeShortId(prefix: string): string {
+  return `${prefix}-${crypto.randomBytes(6).toString('hex')}`;
+}
+
+function makeUserId(): string {
+  return `u-${crypto.randomBytes(6).toString('hex')}`;
+}
+
+function cloneSampleStateForUser(userId: string): AppState {
+  const sample = buildSampleState();
+  if (userId === DEFAULT_USER_ID) {
+    return sample;
+  }
+  const tag = crypto.createHash('sha256').update(`${userId}-${crypto.randomBytes(4).toString('hex')}`).digest('hex').slice(0, 8);
+  const idMap = new Map<string, string>();
+  const remap = (oldId: string): string => {
+    const existing = idMap.get(oldId);
+    if (existing) return existing;
+    const next = `${tag}-${oldId}`.slice(0, 62);
+    idMap.set(oldId, next);
+    return next;
+  };
+
+  return {
+    ...sample,
+    plan: {
+      ...sample.plan,
+      id: remap(sample.plan.id),
+      createdAt: new Date().toISOString(),
+    },
+    days: sample.days.map((day) => ({
+      ...day,
+      id: remap(day.id),
+      meals: day.meals.map((meal) => ({
+        ...meal,
+        id: remap(meal.id),
+        isDone: false,
+        foods: meal.foods.map((food) => {
+          const alternatives = food.alternatives.map((alt) => ({
+            ...alt,
+            id: remap(alt.id),
+          }));
+          return {
+            ...food,
+            id: remap(food.id),
+            activeAlternativeId: food.activeAlternativeId ? remap(food.activeAlternativeId) : null,
+            alternatives,
+          };
+        }),
+      })),
+    })),
+    dateSwaps: {},
+    dateMealsDone: {},
+    dateMealRecipes: {},
+    recipes: sample.recipes.map((r) => ({ ...r, id: remap(r.id) })),
+    shoppingChecks: {},
+    shoppingHiddenKeys: [],
+    customShoppingItems: sample.customShoppingItems.map((c) => ({ ...c, id: remap(c.id), isChecked: false })),
+    shoppingItems: sample.shoppingItems.map((item) => ({ ...item, id: remap(item.id), isChecked: false })),
+    measurements: [],
+  };
+}
+
+function buildEmptyStateForUser(userId: string, userName: string): AppState {
+  const dayLabels = ['Lunedì', 'Martedì', 'Mercoledì', 'Giovedì', 'Venerdì', 'Sabato', 'Domenica'];
+  const prefix = userId === DEFAULT_USER_ID ? 'init' : userId.slice(0, 10);
+  return {
+    storageMode: 'local',
+    plan: {
+      id: `${prefix}-${makeShortId('plan')}`.slice(0, 62),
+      name: `Piano di ${userName}`,
+      goalNote: 'Importa un piano JSON dalla scheda Dati per iniziare.',
+      targetKcal: 2000,
+      targetProtein: 130,
+      targetCarbs: 210,
+      targetFat: 65,
+      goalWeightKg: null,
+      createdAt: new Date().toISOString(),
+    },
+    days: dayLabels.map((label, idx) => ({
+      id: `${prefix}-${makeShortId(`d${idx + 1}`)}`.slice(0, 62),
+      dayIndex: idx,
+      label,
+      focusNote: '',
+      meals: [],
+    })),
+    dateSwaps: {},
+    dateMealsDone: {},
+    dateMealRecipes: {},
+    recipes: [],
+    shoppingChecks: {},
+    shoppingHiddenKeys: [],
+    customShoppingItems: [],
+    shoppingItems: [],
+    measurements: [],
+  };
 }
 
 async function ensureColumn(pool: mysql.Pool, table: string, column: string, definition: string): Promise<void> {
@@ -52,10 +227,39 @@ async function ensureColumn(pool: mysql.Pool, table: string, column: string, def
   }
 }
 
+async function ensureUserIdInPrimaryKey(pool: mysql.Pool, table: string, pkColumns: string[]): Promise<void> {
+  const [rows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND CONSTRAINT_NAME = 'PRIMARY'
+     ORDER BY ORDINAL_POSITION ASC`,
+    [table]
+  );
+  const currentCols = rows.map((r) => String(r.COLUMN_NAME));
+  if (currentCols.includes('user_id')) return;
+  const colsSql = pkColumns.map((c) => `\`${c}\``).join(', ');
+  await pool.query(`ALTER TABLE \`${table}\` DROP PRIMARY KEY, ADD PRIMARY KEY (${colsSql})`);
+}
+
 async function initMariaDBSchema(pool: mysql.Pool): Promise<void> {
   const statements = [
+    `CREATE TABLE IF NOT EXISTS app_users (
+      id VARCHAR(64) NOT NULL,
+      name VARCHAR(100) NOT NULL,
+      pin_hash VARCHAR(255) DEFAULT NULL,
+      created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+    `CREATE TABLE IF NOT EXISTS app_user_sessions (
+      token_hash VARCHAR(64) NOT NULL,
+      user_id VARCHAR(64) NOT NULL,
+      created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (token_hash),
+      KEY idx_user_sessions_user (user_id),
+      CONSTRAINT fk_sessions_user FOREIGN KEY (user_id) REFERENCES app_users (id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
     `CREATE TABLE IF NOT EXISTS diet_plans (
       id VARCHAR(64) NOT NULL,
+      user_id VARCHAR(64) NOT NULL DEFAULT 'default',
       name VARCHAR(160) NOT NULL,
       goal_note VARCHAR(255) DEFAULT NULL,
       target_kcal INT DEFAULT NULL,
@@ -65,7 +269,8 @@ async function initMariaDBSchema(pool: mysql.Pool): Promise<void> {
       goal_weight_kg DECIMAL(5,2) DEFAULT NULL,
       is_active TINYINT(1) NOT NULL DEFAULT 1,
       created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      PRIMARY KEY (id)
+      PRIMARY KEY (id),
+      KEY idx_plans_user (user_id, is_active)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
     `CREATE TABLE IF NOT EXISTS diet_days (
       id VARCHAR(64) NOT NULL,
@@ -148,49 +353,57 @@ async function initMariaDBSchema(pool: mysql.Pool): Promise<void> {
       CONSTRAINT fk_recipes_plan FOREIGN KEY (plan_id) REFERENCES diet_plans (id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
     `CREATE TABLE IF NOT EXISTS daily_food_swaps (
+      user_id VARCHAR(64) NOT NULL DEFAULT 'default',
       date_key DATE NOT NULL,
       food_id VARCHAR(64) NOT NULL,
       alternative_id VARCHAR(64) DEFAULT NULL,
       updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-      PRIMARY KEY (date_key, food_id)
+      PRIMARY KEY (user_id, date_key, food_id)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
     `CREATE TABLE IF NOT EXISTS daily_meal_status (
+      user_id VARCHAR(64) NOT NULL DEFAULT 'default',
       date_key DATE NOT NULL,
       meal_id VARCHAR(64) NOT NULL,
       is_done TINYINT(1) NOT NULL DEFAULT 0,
       updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-      PRIMARY KEY (date_key, meal_id)
+      PRIMARY KEY (user_id, date_key, meal_id)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
     `CREATE TABLE IF NOT EXISTS daily_meal_recipes (
+      user_id VARCHAR(64) NOT NULL DEFAULT 'default',
       date_key DATE NOT NULL,
       meal_id VARCHAR(64) NOT NULL,
       recipe_id VARCHAR(64) NOT NULL,
       updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-      PRIMARY KEY (date_key, meal_id)
+      PRIMARY KEY (user_id, date_key, meal_id)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
     `CREATE TABLE IF NOT EXISTS shopping_checks (
+      user_id VARCHAR(64) NOT NULL DEFAULT 'default',
       item_key VARCHAR(191) NOT NULL,
       is_checked TINYINT(1) NOT NULL DEFAULT 0,
       updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-      PRIMARY KEY (item_key)
+      PRIMARY KEY (user_id, item_key)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
     `CREATE TABLE IF NOT EXISTS shopping_hidden_items (
+      user_id VARCHAR(64) NOT NULL DEFAULT 'default',
       item_key VARCHAR(191) NOT NULL,
       created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      PRIMARY KEY (item_key)
+      PRIMARY KEY (user_id, item_key)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
     `CREATE TABLE IF NOT EXISTS shopping_custom_items (
       id VARCHAR(64) NOT NULL,
+      user_id VARCHAR(64) NOT NULL DEFAULT 'default',
       name VARCHAR(160) NOT NULL,
       quantity DECIMAL(8,2) NOT NULL DEFAULT 1,
       unit VARCHAR(32) NOT NULL DEFAULT 'pz',
       category VARCHAR(64) NOT NULL DEFAULT 'Altro',
       is_checked TINYINT(1) NOT NULL DEFAULT 0,
       created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      PRIMARY KEY (id)
+      PRIMARY KEY (id),
+      KEY idx_custom_shopping_user (user_id)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
     `CREATE TABLE IF NOT EXISTS shopping_items (
       id VARCHAR(64) NOT NULL,
+      user_id VARCHAR(64) NOT NULL DEFAULT 'default',
       name VARCHAR(160) NOT NULL,
       quantity DECIMAL(8,2) NOT NULL DEFAULT 1,
       unit VARCHAR(32) NOT NULL DEFAULT 'pz',
@@ -200,10 +413,11 @@ async function initMariaDBSchema(pool: mysql.Pool): Promise<void> {
       source VARCHAR(16) NOT NULL DEFAULT 'custom',
       created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
       PRIMARY KEY (id),
-      KEY idx_shopping_items_order (sort_order)
+      KEY idx_shopping_items_order (user_id, sort_order)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
     `CREATE TABLE IF NOT EXISTS body_measurements (
       id VARCHAR(64) NOT NULL,
+      user_id VARCHAR(64) NOT NULL DEFAULT 'default',
       recorded_on DATE NOT NULL,
       weight_kg DECIMAL(5,2) NOT NULL,
       waist_cm DECIMAL(5,1) DEFAULT NULL,
@@ -214,60 +428,100 @@ async function initMariaDBSchema(pool: mysql.Pool): Promise<void> {
       notes VARCHAR(255) DEFAULT NULL,
       created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
       PRIMARY KEY (id),
-      KEY idx_measurements_date (recorded_on)
+      KEY idx_measurements_date (user_id, recorded_on)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
   ];
 
   for (const sql of statements) {
     await pool.query(sql);
   }
+
   await ensureColumn(pool, 'food_alternatives', 'origin', "VARCHAR(16) NOT NULL DEFAULT 'json'");
   await ensureColumn(pool, 'recipes', 'source_type', "VARCHAR(24) NOT NULL DEFAULT 'manual'");
   await ensureColumn(pool, 'recipes', 'source_url', 'VARCHAR(512) DEFAULT NULL');
+
+  // Migrazione sicura per installazioni precedenti senza multi-utente
+  const userScopedTables = [
+    'diet_plans',
+    'daily_food_swaps',
+    'daily_meal_status',
+    'daily_meal_recipes',
+    'shopping_checks',
+    'shopping_hidden_items',
+    'shopping_custom_items',
+    'shopping_items',
+    'body_measurements',
+  ];
+  for (const tbl of userScopedTables) {
+    await ensureColumn(pool, tbl, 'user_id', "VARCHAR(64) NOT NULL DEFAULT 'default'");
+  }
+
+  await ensureUserIdInPrimaryKey(pool, 'daily_food_swaps', ['user_id', 'date_key', 'food_id']);
+  await ensureUserIdInPrimaryKey(pool, 'daily_meal_status', ['user_id', 'date_key', 'meal_id']);
+  await ensureUserIdInPrimaryKey(pool, 'daily_meal_recipes', ['user_id', 'date_key', 'meal_id']);
+  await ensureUserIdInPrimaryKey(pool, 'shopping_checks', ['user_id', 'item_key']);
+  await ensureUserIdInPrimaryKey(pool, 'shopping_hidden_items', ['user_id', 'item_key']);
+
+  // Garantisce la presenza del profilo principale 'default'
+  const [userCount] = await pool.query<mysql.RowDataPacket[]>('SELECT COUNT(*) AS cnt FROM app_users');
+  if (Number(userCount[0]?.cnt ?? 0) === 0) {
+    await pool.execute(
+      'INSERT IGNORE INTO app_users (id, name, pin_hash) VALUES (?, ?, NULL)',
+      [DEFAULT_USER_ID, DEFAULT_USER_NAME]
+    );
+  }
 }
 
-async function seedMariaDBIfEmpty(pool: mysql.Pool): Promise<void> {
-  const [rows] = await pool.query<mysql.RowDataPacket[]>('SELECT COUNT(*) AS cnt FROM diet_plans');
-  if (Number(rows[0]?.cnt ?? 0) > 0) return;
-  const sample = buildSampleState();
-  await replacePlanInMariaDB(pool, {
-    plan: sample.plan,
-    days: sample.days,
-    recipes: sample.recipes,
-    measurements: sample.measurements,
+async function seedMariaDBForUser(pool: mysql.Pool, userId: string, state: AppState): Promise<void> {
+  await replacePlanInMariaDB(pool, userId, {
+    plan: state.plan,
+    days: state.days,
+    recipes: state.recipes,
+    measurements: state.measurements,
   });
-  for (const [k, v] of Object.entries(sample.shoppingChecks)) {
+  for (const [k, v] of Object.entries(state.shoppingChecks)) {
     await pool.execute(
-      'INSERT INTO shopping_checks (item_key, is_checked) VALUES (?, ?) ON DUPLICATE KEY UPDATE is_checked = VALUES(is_checked)',
-      [k, v ? 1 : 0]
+      'INSERT INTO shopping_checks (user_id, item_key, is_checked) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE is_checked = VALUES(is_checked)',
+      [userId, k, v ? 1 : 0]
     );
   }
-  for (const item of sample.customShoppingItems) {
+  for (const item of state.customShoppingItems) {
     await pool.execute(
-      'INSERT INTO shopping_custom_items (id, name, quantity, unit, category, is_checked) VALUES (?, ?, ?, ?, ?, ?)',
-      [item.id, item.name, item.quantity, item.unit, item.category, item.isChecked ? 1 : 0]
+      'INSERT INTO shopping_custom_items (id, user_id, name, quantity, unit, category, is_checked) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      [item.id, userId, item.name, item.quantity, item.unit, item.category, item.isChecked ? 1 : 0]
     );
   }
-  for (const item of sample.shoppingItems) {
+  for (const item of state.shoppingItems) {
     await pool.execute(
-      `INSERT INTO shopping_items (id, name, quantity, unit, category, is_checked, sort_order, source)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO shopping_items (id, user_id, name, quantity, unit, category, is_checked, sort_order, source)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON DUPLICATE KEY UPDATE name = VALUES(name)`,
-      [item.id, item.name, item.quantity, item.unit, item.category, item.isChecked ? 1 : 0, item.sortOrder, item.source]
+      [item.id, userId, item.name, item.quantity, item.unit, item.category, item.isChecked ? 1 : 0, item.sortOrder, item.source]
     );
   }
 }
 
-async function replacePlanInMariaDB(pool: mysql.Pool, bundle: ParsedImportBundle): Promise<void> {
+async function seedMariaDBIfEmpty(pool: mysql.Pool, userId: string): Promise<void> {
+  const [rows] = await pool.execute<mysql.RowDataPacket[]>(
+    'SELECT COUNT(*) AS cnt FROM diet_plans WHERE user_id = ?',
+    [userId]
+  );
+  if (Number(rows[0]?.cnt ?? 0) > 0) return;
+  const sample = cloneSampleStateForUser(userId);
+  await seedMariaDBForUser(pool, userId, sample);
+}
+
+async function replacePlanInMariaDB(pool: mysql.Pool, userId: string, bundle: ParsedImportBundle): Promise<void> {
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
-    await conn.query('UPDATE diet_plans SET is_active = 0');
+    await conn.execute('UPDATE diet_plans SET is_active = 0 WHERE user_id = ?', [userId]);
     await conn.execute(
-      `INSERT INTO diet_plans (id, name, goal_note, target_kcal, target_protein, target_carbs, target_fat, goal_weight_kg, is_active)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+      `INSERT INTO diet_plans (id, user_id, name, goal_note, target_kcal, target_protein, target_carbs, target_fat, goal_weight_kg, is_active)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
       [
         bundle.plan.id,
+        userId,
         bundle.plan.name,
         bundle.plan.goalNote,
         bundle.plan.targetKcal,
@@ -350,10 +604,10 @@ async function replacePlanInMariaDB(pool: mysql.Pool, bundle: ParsedImportBundle
 
     for (const m of bundle.measurements) {
       await conn.execute(
-        `INSERT INTO body_measurements (id, recorded_on, weight_kg, waist_cm, hips_cm, chest_cm, arm_cm, thigh_cm, notes)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO body_measurements (id, user_id, recorded_on, weight_kg, waist_cm, hips_cm, chest_cm, arm_cm, thigh_cm, notes)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON DUPLICATE KEY UPDATE weight_kg = VALUES(weight_kg)`,
-        [m.id, m.recordedOn, m.weightKg, m.waistCm, m.hipsCm, m.chestCm, m.armCm, m.thighCm, m.notes]
+        [m.id, userId, m.recordedOn, m.weightKg, m.waistCm, m.hipsCm, m.chestCm, m.armCm, m.thighCm, m.notes]
       );
     }
 
@@ -384,7 +638,7 @@ async function ensureBackend(): Promise<boolean> {
           charset: 'utf8mb4',
         });
         await initMariaDBSchema(mariaPool);
-        await seedMariaDBIfEmpty(mariaPool);
+        await seedMariaDBIfEmpty(mariaPool, DEFAULT_USER_ID);
         return true;
       } catch (err) {
         console.error('MariaDB non raggiungibile, uso archivio JSON locale del server:', (err as Error).message);
@@ -395,18 +649,77 @@ async function ensureBackend(): Promise<boolean> {
   return mariaInitPromise;
 }
 
-function readLocalStore(): AppState {
+function readUsersStore(): UsersStoreFile {
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
   }
-  if (!fs.existsSync(STORE_PATH)) {
-    const sample = buildSampleState();
-    writeLocalStore(sample);
+  if (!fs.existsSync(USERS_STORE_PATH)) {
+    const initial: UsersStoreFile = {
+      users: [
+        {
+          id: DEFAULT_USER_ID,
+          name: DEFAULT_USER_NAME,
+          pinHash: null,
+          createdAt: new Date().toISOString(),
+        },
+      ],
+      sessions: {},
+    };
+    writeUsersStore(initial);
+    return initial;
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(USERS_STORE_PATH, 'utf-8')) as Partial<UsersStoreFile>;
+    const users = Array.isArray(parsed.users) ? parsed.users : [];
+    if (users.length === 0) {
+      users.push({
+        id: DEFAULT_USER_ID,
+        name: DEFAULT_USER_NAME,
+        pinHash: null,
+        createdAt: new Date().toISOString(),
+      });
+    }
+    return {
+      users,
+      sessions: parsed.sessions && typeof parsed.sessions === 'object' ? parsed.sessions : {},
+    };
+  } catch {
+    return {
+      users: [
+        {
+          id: DEFAULT_USER_ID,
+          name: DEFAULT_USER_NAME,
+          pinHash: null,
+          createdAt: new Date().toISOString(),
+        },
+      ],
+      sessions: {},
+    };
+  }
+}
+
+function writeUsersStore(store: UsersStoreFile): void {
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+  const tmpPath = `${USERS_STORE_PATH}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(store, null, 2), 'utf-8');
+  fs.renameSync(tmpPath, USERS_STORE_PATH);
+}
+
+function readLocalStore(userId: string): AppState {
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+  const storePath = resolveUserStorePath(userId);
+  if (!fs.existsSync(storePath)) {
+    const sample = cloneSampleStateForUser(userId);
+    writeLocalStore(userId, sample);
     return sample;
   }
-  const raw = fs.readFileSync(STORE_PATH, 'utf-8');
+  const raw = fs.readFileSync(storePath, 'utf-8');
   const parsed = JSON.parse(raw) as Partial<AppState>;
-  const base = buildSampleState();
+  const base = cloneSampleStateForUser(userId);
   return {
     storageMode: 'local',
     plan: parsed.plan ?? base.plan,
@@ -434,13 +747,14 @@ function readLocalStore(): AppState {
   };
 }
 
-function writeLocalStore(state: AppState): void {
+function writeLocalStore(userId: string, state: AppState): void {
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
   }
-  const tmpPath = `${STORE_PATH}.tmp`;
+  const storePath = resolveUserStorePath(userId);
+  const tmpPath = `${storePath}.tmp`;
   fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2), 'utf-8');
-  fs.renameSync(tmpPath, STORE_PATH);
+  fs.renameSync(tmpPath, storePath);
 }
 
 function parseJsonColumn<T>(val: unknown, fallback: T): T {
@@ -460,18 +774,287 @@ function formatSqlDateKey(val: unknown): string {
   return String(val).slice(0, 10);
 }
 
-export async function getAppState(): Promise<AppState> {
+// =========================================================================
+// Gestione profili utente e sessioni opzionali protette da PIN
+// =========================================================================
+
+export async function listUsers(): Promise<AppUser[]> {
   const isMaria = await ensureBackend();
-  if (!isMaria || !mariaPool) {
-    return readLocalStore();
+  if (isMaria && mariaPool) {
+    const [rows] = await mariaPool.query<mysql.RowDataPacket[]>(
+      'SELECT id, name, pin_hash, created_at FROM app_users ORDER BY created_at ASC, name ASC'
+    );
+    return rows.map((r) => ({
+      id: String(r.id),
+      name: String(r.name),
+      hasPin: Boolean(r.pin_hash),
+      createdAt: new Date(r.created_at).toISOString(),
+    }));
+  }
+  const store = readUsersStore();
+  return store.users.map(toPublicUser);
+}
+
+export async function getUserRecordById(userId: string): Promise<StoredUserRecord | null> {
+  const safeId = assertValidUserId(userId);
+  const isMaria = await ensureBackend();
+  if (isMaria && mariaPool) {
+    const [rows] = await mariaPool.execute<mysql.RowDataPacket[]>(
+      'SELECT id, name, pin_hash, created_at FROM app_users WHERE id = ? LIMIT 1',
+      [safeId]
+    );
+    if (rows.length === 0) return null;
+    const r = rows[0];
+    return {
+      id: String(r.id),
+      name: String(r.name),
+      pinHash: r.pin_hash ? String(r.pin_hash) : null,
+      createdAt: new Date(r.created_at).toISOString(),
+    };
+  }
+  const store = readUsersStore();
+  return store.users.find((u) => u.id === safeId) ?? null;
+}
+
+export async function createUser(input: {
+  name: string;
+  pin?: string;
+  seedSample?: boolean;
+}): Promise<{ user: AppUser; token: string | null }> {
+  const name = input.name.trim().slice(0, 100);
+  if (!name) throw new Error('Inserisci il nome del profilo.');
+  const cleanPin = typeof input.pin === 'string' ? input.pin.trim() : '';
+  if (cleanPin && cleanPin.length < 4) {
+    throw new Error('Il PIN deve avere almeno 4 caratteri.');
+  }
+  const pinHash = cleanPin ? hashPin(cleanPin) : null;
+  const userId = makeUserId();
+  const createdAt = new Date().toISOString();
+  const initialState = input.seedSample ? cloneSampleStateForUser(userId) : buildEmptyStateForUser(userId, name);
+  const session = pinHash ? createSessionToken() : null;
+
+  const isMaria = await ensureBackend();
+  if (isMaria && mariaPool) {
+    await mariaPool.execute(
+      'INSERT INTO app_users (id, name, pin_hash) VALUES (?, ?, ?)',
+      [userId, name, pinHash]
+    );
+    await seedMariaDBForUser(mariaPool, userId, initialState);
+    if (session) {
+      await mariaPool.execute(
+        'INSERT INTO app_user_sessions (token_hash, user_id) VALUES (?, ?)',
+        [session.hash, userId]
+      );
+    }
+    return {
+      user: { id: userId, name, hasPin: Boolean(pinHash), createdAt },
+      token: session ? session.raw : null,
+    };
   }
 
-  const [planRows] = await mariaPool.query<mysql.RowDataPacket[]>(
-    'SELECT * FROM diet_plans WHERE is_active = 1 ORDER BY created_at DESC LIMIT 1'
+  const usersStore = readUsersStore();
+  const record: StoredUserRecord = { id: userId, name, pinHash, createdAt };
+  usersStore.users.push(record);
+  if (session) {
+    usersStore.sessions[session.hash] = userId;
+  }
+  writeUsersStore(usersStore);
+  writeLocalStore(userId, initialState);
+  return { user: toPublicUser(record), token: session ? session.raw : null };
+}
+
+export async function authenticateUser(
+  userId: string,
+  pin?: string
+): Promise<{ user: AppUser; token: string | null }> {
+  const record = await getUserRecordById(userId);
+  if (!record) {
+    throw new Error('Profilo non trovato.');
+  }
+  if (!record.pinHash) {
+    return { user: toPublicUser(record), token: null };
+  }
+  const providedPin = typeof pin === 'string' ? pin.trim() : '';
+  if (!providedPin || !verifyPin(providedPin, record.pinHash)) {
+    const err = new Error('PIN non corretto.') as Error & { statusCode?: number };
+    err.statusCode = 401;
+    throw err;
+  }
+  const session = createSessionToken();
+  const isMaria = await ensureBackend();
+  if (isMaria && mariaPool) {
+    await mariaPool.execute(
+      'INSERT INTO app_user_sessions (token_hash, user_id) VALUES (?, ?)',
+      [session.hash, record.id]
+    );
+  } else {
+    const store = readUsersStore();
+    store.sessions[session.hash] = record.id;
+    writeUsersStore(store);
+  }
+  return { user: toPublicUser(record), token: session.raw };
+}
+
+export async function verifyUserSession(userId: string, rawToken?: string): Promise<boolean> {
+  if (!rawToken || !isValidUserId(userId)) return false;
+  const hashed = hashToken(rawToken);
+  const isMaria = await ensureBackend();
+  if (isMaria && mariaPool) {
+    const [rows] = await mariaPool.execute<mysql.RowDataPacket[]>(
+      'SELECT user_id FROM app_user_sessions WHERE token_hash = ? AND user_id = ? LIMIT 1',
+      [hashed, userId]
+    );
+    return rows.length > 0;
+  }
+  const store = readUsersStore();
+  return store.sessions[hashed] === userId;
+}
+
+export async function renameUser(userId: string, rawName: string): Promise<AppUser> {
+  const safeId = assertValidUserId(userId);
+  const name = rawName.trim().slice(0, 100);
+  if (!name) throw new Error('Inserisci un nome valido.');
+  const isMaria = await ensureBackend();
+  if (isMaria && mariaPool) {
+    await mariaPool.execute('UPDATE app_users SET name = ? WHERE id = ?', [name, safeId]);
+    const updated = await getUserRecordById(safeId);
+    if (!updated) throw new Error('Profilo non trovato.');
+    return toPublicUser(updated);
+  }
+  const store = readUsersStore();
+  const target = store.users.find((u) => u.id === safeId);
+  if (!target) throw new Error('Profilo non trovato.');
+  target.name = name;
+  writeUsersStore(store);
+  return toPublicUser(target);
+}
+
+export async function updateUserPin(
+  userId: string,
+  newPin: string | null
+): Promise<{ user: AppUser; token: string | null }> {
+  const safeId = assertValidUserId(userId);
+  const cleanPin = newPin === null ? '' : newPin.trim();
+  if (cleanPin && cleanPin.length < 4) {
+    throw new Error('Il PIN deve avere almeno 4 caratteri.');
+  }
+  const pinHash = cleanPin ? hashPin(cleanPin) : null;
+  const session = pinHash ? createSessionToken() : null;
+
+  const isMaria = await ensureBackend();
+  if (isMaria && mariaPool) {
+    const [existing] = await mariaPool.execute<mysql.RowDataPacket[]>(
+      'SELECT id FROM app_users WHERE id = ? LIMIT 1',
+      [safeId]
+    );
+    if (existing.length === 0) throw new Error('Profilo non trovato.');
+    await mariaPool.execute('UPDATE app_users SET pin_hash = ? WHERE id = ?', [pinHash, safeId]);
+    await mariaPool.execute('DELETE FROM app_user_sessions WHERE user_id = ?', [safeId]);
+    if (session) {
+      await mariaPool.execute(
+        'INSERT INTO app_user_sessions (token_hash, user_id) VALUES (?, ?)',
+        [session.hash, safeId]
+      );
+    }
+    const updated = await getUserRecordById(safeId);
+    if (!updated) throw new Error('Profilo non trovato.');
+    return { user: toPublicUser(updated), token: session ? session.raw : null };
+  }
+
+  const store = readUsersStore();
+  const target = store.users.find((u) => u.id === safeId);
+  if (!target) throw new Error('Profilo non trovato.');
+  target.pinHash = pinHash;
+  for (const [tokHash, uid] of Object.entries(store.sessions)) {
+    if (uid === safeId) delete store.sessions[tokHash];
+  }
+  if (session) {
+    store.sessions[session.hash] = safeId;
+  }
+  writeUsersStore(store);
+  return { user: toPublicUser(target), token: session ? session.raw : null };
+}
+
+export async function deleteUser(userId: string): Promise<void> {
+  const safeId = assertValidUserId(userId);
+  const all = await listUsers();
+  if (all.length <= 1) {
+    throw new Error('Non puoi eliminare l’ultimo profilo rimasto.');
+  }
+  if (!all.some((u) => u.id === safeId)) {
+    throw new Error('Profilo non trovato.');
+  }
+
+  const isMaria = await ensureBackend();
+  if (isMaria && mariaPool) {
+    const conn = await mariaPool.getConnection();
+    try {
+      await conn.beginTransaction();
+      await conn.execute('DELETE FROM diet_plans WHERE user_id = ?', [safeId]);
+      await conn.execute('DELETE FROM daily_food_swaps WHERE user_id = ?', [safeId]);
+      await conn.execute('DELETE FROM daily_meal_status WHERE user_id = ?', [safeId]);
+      await conn.execute('DELETE FROM daily_meal_recipes WHERE user_id = ?', [safeId]);
+      await conn.execute('DELETE FROM shopping_checks WHERE user_id = ?', [safeId]);
+      await conn.execute('DELETE FROM shopping_hidden_items WHERE user_id = ?', [safeId]);
+      await conn.execute('DELETE FROM shopping_custom_items WHERE user_id = ?', [safeId]);
+      await conn.execute('DELETE FROM shopping_items WHERE user_id = ?', [safeId]);
+      await conn.execute('DELETE FROM body_measurements WHERE user_id = ?', [safeId]);
+      await conn.execute('DELETE FROM app_user_sessions WHERE user_id = ?', [safeId]);
+      await conn.execute('DELETE FROM app_users WHERE id = ?', [safeId]);
+      await conn.commit();
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+    return;
+  }
+
+  const store = readUsersStore();
+  store.users = store.users.filter((u) => u.id !== safeId);
+  for (const [tokHash, uid] of Object.entries(store.sessions)) {
+    if (uid === safeId) delete store.sessions[tokHash];
+  }
+  writeUsersStore(store);
+
+  const filePath = resolveUserStorePath(safeId);
+  if (safeId !== DEFAULT_USER_ID && fs.existsSync(filePath)) {
+    fs.unlinkSync(filePath);
+  }
+}
+
+// =========================================================================
+// Stato piano, alimenti, ricette, spesa e misurazioni (scoped per userId)
+// =========================================================================
+
+export async function getAppState(userId = DEFAULT_USER_ID): Promise<AppState> {
+  const safeUserId = assertValidUserId(userId);
+  const userRecord = await getUserRecordById(safeUserId);
+  const currentUser = userRecord ? toPublicUser(userRecord) : undefined;
+
+  const isMaria = await ensureBackend();
+  if (!isMaria || !mariaPool) {
+    const local = readLocalStore(safeUserId);
+    return { ...local, currentUser };
+  }
+
+  const [planRows] = await mariaPool.execute<mysql.RowDataPacket[]>(
+    'SELECT * FROM diet_plans WHERE user_id = ? AND is_active = 1 ORDER BY created_at DESC LIMIT 1',
+    [safeUserId]
   );
   if (planRows.length === 0) {
-    await seedMariaDBIfEmpty(mariaPool);
-    return getAppState();
+    await seedMariaDBIfEmpty(mariaPool, safeUserId);
+    const [retryRows] = await mariaPool.execute<mysql.RowDataPacket[]>(
+      'SELECT * FROM diet_plans WHERE user_id = ? AND is_active = 1 ORDER BY created_at DESC LIMIT 1',
+      [safeUserId]
+    );
+    if (retryRows.length === 0) {
+      const fallback = buildEmptyStateForUser(safeUserId, currentUser?.name ?? 'Utente');
+      await seedMariaDBForUser(mariaPool, safeUserId, fallback);
+      return { ...fallback, storageMode: 'mariadb', currentUser };
+    }
+    return getAppState(safeUserId);
   }
   const p = planRows[0];
   const plan: DietPlan = {
@@ -486,18 +1069,18 @@ export async function getAppState(): Promise<AppState> {
     createdAt: new Date(p.created_at).toISOString(),
   };
 
-  const [dayRows] = await mariaPool.query<mysql.RowDataPacket[]>(
+  const [dayRows] = await mariaPool.execute<mysql.RowDataPacket[]>(
     'SELECT * FROM diet_days WHERE plan_id = ? ORDER BY day_index ASC',
     [plan.id]
   );
-  const [mealRows] = await mariaPool.query<mysql.RowDataPacket[]>(
+  const [mealRows] = await mariaPool.execute<mysql.RowDataPacket[]>(
     `SELECT m.* FROM diet_meals m
      INNER JOIN diet_days d ON d.id = m.day_id
      WHERE d.plan_id = ?
      ORDER BY m.meal_order ASC`,
     [plan.id]
   );
-  const [foodRows] = await mariaPool.query<mysql.RowDataPacket[]>(
+  const [foodRows] = await mariaPool.execute<mysql.RowDataPacket[]>(
     `SELECT f.* FROM diet_foods f
      INNER JOIN diet_meals m ON m.id = f.meal_id
      INNER JOIN diet_days d ON d.id = m.day_id
@@ -505,7 +1088,7 @@ export async function getAppState(): Promise<AppState> {
      ORDER BY f.food_order ASC`,
     [plan.id]
   );
-  const [altRows] = await mariaPool.query<mysql.RowDataPacket[]>(
+  const [altRows] = await mariaPool.execute<mysql.RowDataPacket[]>(
     `SELECT a.* FROM food_alternatives a
      INNER JOIN diet_foods f ON f.id = a.food_id
      INNER JOIN diet_meals m ON m.id = f.meal_id
@@ -577,7 +1160,10 @@ export async function getAppState(): Promise<AppState> {
     meals: mealsByDay.get(String(d.id)) ?? [],
   }));
 
-  const [swapRows] = await mariaPool.query<mysql.RowDataPacket[]>('SELECT date_key, food_id, alternative_id FROM daily_food_swaps');
+  const [swapRows] = await mariaPool.execute<mysql.RowDataPacket[]>(
+    'SELECT date_key, food_id, alternative_id FROM daily_food_swaps WHERE user_id = ?',
+    [safeUserId]
+  );
   const dateSwaps: Record<string, Record<string, string | null>> = {};
   for (const row of swapRows) {
     const dk = formatSqlDateKey(row.date_key);
@@ -585,7 +1171,10 @@ export async function getAppState(): Promise<AppState> {
     dateSwaps[dk][String(row.food_id)] = row.alternative_id ? String(row.alternative_id) : null;
   }
 
-  const [statusRows] = await mariaPool.query<mysql.RowDataPacket[]>('SELECT date_key, meal_id, is_done FROM daily_meal_status');
+  const [statusRows] = await mariaPool.execute<mysql.RowDataPacket[]>(
+    'SELECT date_key, meal_id, is_done FROM daily_meal_status WHERE user_id = ?',
+    [safeUserId]
+  );
   const dateMealsDone: Record<string, Record<string, boolean>> = {};
   for (const row of statusRows) {
     const dk = formatSqlDateKey(row.date_key);
@@ -593,7 +1182,10 @@ export async function getAppState(): Promise<AppState> {
     dateMealsDone[dk][String(row.meal_id)] = Boolean(row.is_done);
   }
 
-  const [linkRows] = await mariaPool.query<mysql.RowDataPacket[]>('SELECT date_key, meal_id, recipe_id FROM daily_meal_recipes');
+  const [linkRows] = await mariaPool.execute<mysql.RowDataPacket[]>(
+    'SELECT date_key, meal_id, recipe_id FROM daily_meal_recipes WHERE user_id = ?',
+    [safeUserId]
+  );
   const dateMealRecipes: Record<string, Record<string, string>> = {};
   for (const row of linkRows) {
     const dk = formatSqlDateKey(row.date_key);
@@ -601,7 +1193,7 @@ export async function getAppState(): Promise<AppState> {
     dateMealRecipes[dk][String(row.meal_id)] = String(row.recipe_id);
   }
 
-  const [recipeRows] = await mariaPool.query<mysql.RowDataPacket[]>(
+  const [recipeRows] = await mariaPool.execute<mysql.RowDataPacket[]>(
     'SELECT * FROM recipes WHERE plan_id = ?',
     [plan.id]
   );
@@ -629,17 +1221,24 @@ export async function getAppState(): Promise<AppState> {
     };
   });
 
-  const [checkRows] = await mariaPool.query<mysql.RowDataPacket[]>('SELECT item_key, is_checked FROM shopping_checks');
+  const [checkRows] = await mariaPool.execute<mysql.RowDataPacket[]>(
+    'SELECT item_key, is_checked FROM shopping_checks WHERE user_id = ?',
+    [safeUserId]
+  );
   const shoppingChecks: Record<string, boolean> = {};
   for (const row of checkRows) {
     shoppingChecks[String(row.item_key)] = Boolean(row.is_checked);
   }
 
-  const [hiddenRows] = await mariaPool.query<mysql.RowDataPacket[]>('SELECT item_key FROM shopping_hidden_items');
+  const [hiddenRows] = await mariaPool.execute<mysql.RowDataPacket[]>(
+    'SELECT item_key FROM shopping_hidden_items WHERE user_id = ?',
+    [safeUserId]
+  );
   const shoppingHiddenKeys: string[] = hiddenRows.map((row) => String(row.item_key));
 
-  const [customRows] = await mariaPool.query<mysql.RowDataPacket[]>(
-    'SELECT * FROM shopping_custom_items ORDER BY created_at DESC'
+  const [customRows] = await mariaPool.execute<mysql.RowDataPacket[]>(
+    'SELECT * FROM shopping_custom_items WHERE user_id = ? ORDER BY created_at DESC',
+    [safeUserId]
   );
   const customShoppingItems: CustomShoppingItem[] = customRows.map((c) => ({
     id: String(c.id),
@@ -650,8 +1249,9 @@ export async function getAppState(): Promise<AppState> {
     isChecked: Boolean(c.is_checked),
   }));
 
-  const [itemRows] = await mariaPool.query<mysql.RowDataPacket[]>(
-    'SELECT * FROM shopping_items ORDER BY sort_order ASC, created_at ASC'
+  const [itemRows] = await mariaPool.execute<mysql.RowDataPacket[]>(
+    'SELECT * FROM shopping_items WHERE user_id = ? ORDER BY sort_order ASC, created_at ASC',
+    [safeUserId]
   );
   const shoppingItems: ShoppingListItem[] = itemRows.map((row, idx) => ({
     id: String(row.id),
@@ -664,8 +1264,9 @@ export async function getAppState(): Promise<AppState> {
     source: row.source === 'plan' ? 'plan' : 'custom',
   }));
 
-  const [measRows] = await mariaPool.query<mysql.RowDataPacket[]>(
-    'SELECT * FROM body_measurements ORDER BY recorded_on ASC, created_at ASC'
+  const [measRows] = await mariaPool.execute<mysql.RowDataPacket[]>(
+    'SELECT * FROM body_measurements WHERE user_id = ? ORDER BY recorded_on ASC, created_at ASC',
+    [safeUserId]
   );
   const measurements: BodyMeasurement[] = measRows.map((m) => ({
     id: String(m.id),
@@ -681,6 +1282,7 @@ export async function getAppState(): Promise<AppState> {
 
   return {
     storageMode: 'mariadb',
+    currentUser,
     plan,
     days,
     dateSwaps,
@@ -695,13 +1297,14 @@ export async function getAppState(): Promise<AppState> {
   };
 }
 
-export async function importDietBundle(bundle: ParsedImportBundle): Promise<AppState> {
+export async function importDietBundle(userId: string, bundle: ParsedImportBundle): Promise<AppState> {
+  const safeUserId = assertValidUserId(userId);
   const isMaria = await ensureBackend();
   if (isMaria && mariaPool) {
-    await replacePlanInMariaDB(mariaPool, bundle);
-    return getAppState();
+    await replacePlanInMariaDB(mariaPool, safeUserId, bundle);
+    return getAppState(safeUserId);
   }
-  const current = readLocalStore();
+  const current = readLocalStore(safeUserId);
   const next: AppState = {
     ...current,
     plan: bundle.plan,
@@ -714,18 +1317,31 @@ export async function importDietBundle(bundle: ParsedImportBundle): Promise<AppS
     shoppingChecks: {},
     shoppingHiddenKeys: [],
   };
-  writeLocalStore(next);
-  return next;
+  writeLocalStore(safeUserId, next);
+  return getAppState(safeUserId);
 }
 
 export async function swapFoodAlternative(
+  userId: string,
   foodId: string,
   alternativeId: string | null,
   rawDateKey?: string
 ): Promise<AppState> {
+  const safeUserId = assertValidUserId(userId);
   const dateKey = normalizeDateKey(rawDateKey);
   const isMaria = await ensureBackend();
   if (isMaria && mariaPool) {
+    const [foodCheck] = await mariaPool.execute<mysql.RowDataPacket[]>(
+      `SELECT f.id FROM diet_foods f
+       INNER JOIN diet_meals m ON m.id = f.meal_id
+       INNER JOIN diet_days d ON d.id = m.day_id
+       INNER JOIN diet_plans p ON p.id = d.plan_id
+       WHERE f.id = ? AND p.user_id = ? LIMIT 1`,
+      [foodId, safeUserId]
+    );
+    if (foodCheck.length === 0) {
+      throw new Error('Alimento non trovato per questo profilo.');
+    }
     if (alternativeId) {
       const [altCheck] = await mariaPool.execute<mysql.RowDataPacket[]>(
         'SELECT id FROM food_alternatives WHERE id = ? AND food_id = ?',
@@ -736,14 +1352,14 @@ export async function swapFoodAlternative(
       }
     }
     await mariaPool.execute(
-      `INSERT INTO daily_food_swaps (date_key, food_id, alternative_id) VALUES (?, ?, ?)
+      `INSERT INTO daily_food_swaps (user_id, date_key, food_id, alternative_id) VALUES (?, ?, ?, ?)
        ON DUPLICATE KEY UPDATE alternative_id = VALUES(alternative_id)`,
-      [dateKey, foodId, alternativeId]
+      [safeUserId, dateKey, foodId, alternativeId]
     );
-    return getAppState();
+    return getAppState(safeUserId);
   }
 
-  const state = readLocalStore();
+  const state = readLocalStore(safeUserId);
   let targetFood: DietFood | null = null;
   for (const day of state.days) {
     for (const meal of day.meals) {
@@ -759,20 +1375,32 @@ export async function swapFoodAlternative(
 
   state.dateSwaps[dateKey] = state.dateSwaps[dateKey] ?? {};
   state.dateSwaps[dateKey][foodId] = alternativeId;
-  writeLocalStore(state);
-  return state;
+  writeLocalStore(safeUserId, state);
+  return getAppState(safeUserId);
 }
 
 export async function addFoodAlternative(
+  userId: string,
   foodId: string,
   input: Omit<FoodAlternative, 'id'>,
   activateDateKey?: string
 ): Promise<AppState> {
-  const altId = `alt-${crypto.randomBytes(4).toString('hex')}`;
+  const safeUserId = assertValidUserId(userId);
+  const altId = makeShortId('alt');
   const dateKey = activateDateKey ? normalizeDateKey(activateDateKey) : null;
   const isMaria = await ensureBackend();
 
   if (isMaria && mariaPool) {
+    const [foodCheck] = await mariaPool.execute<mysql.RowDataPacket[]>(
+      `SELECT f.id FROM diet_foods f
+       INNER JOIN diet_meals m ON m.id = f.meal_id
+       INNER JOIN diet_days d ON d.id = m.day_id
+       INNER JOIN diet_plans p ON p.id = d.plan_id
+       WHERE f.id = ? AND p.user_id = ? LIMIT 1`,
+      [foodId, safeUserId]
+    );
+    if (foodCheck.length === 0) throw new Error('Alimento non trovato per questo profilo.');
+
     const [cntRows] = await mariaPool.execute<mysql.RowDataPacket[]>(
       'SELECT COALESCE(MAX(alt_order), -1) + 1 AS next_order FROM food_alternatives WHERE food_id = ?',
       [foodId]
@@ -798,15 +1426,15 @@ export async function addFoodAlternative(
     );
     if (dateKey) {
       await mariaPool.execute(
-        `INSERT INTO daily_food_swaps (date_key, food_id, alternative_id) VALUES (?, ?, ?)
+        `INSERT INTO daily_food_swaps (user_id, date_key, food_id, alternative_id) VALUES (?, ?, ?, ?)
          ON DUPLICATE KEY UPDATE alternative_id = VALUES(alternative_id)`,
-        [dateKey, foodId, altId]
+        [safeUserId, dateKey, foodId, altId]
       );
     }
-    return getAppState();
+    return getAppState(safeUserId);
   }
 
-  const state = readLocalStore();
+  const state = readLocalStore(safeUserId);
   let found = false;
   for (const day of state.days) {
     for (const meal of day.meals) {
@@ -823,97 +1451,122 @@ export async function addFoodAlternative(
     state.dateSwaps[dateKey] = state.dateSwaps[dateKey] ?? {};
     state.dateSwaps[dateKey][foodId] = altId;
   }
-  writeLocalStore(state);
-  return state;
+  writeLocalStore(safeUserId, state);
+  return getAppState(safeUserId);
 }
 
-export async function toggleMealDone(mealId: string, rawDateKey?: string): Promise<AppState> {
+export async function toggleMealDone(userId: string, mealId: string, rawDateKey?: string): Promise<AppState> {
+  const safeUserId = assertValidUserId(userId);
   const dateKey = normalizeDateKey(rawDateKey);
   const isMaria = await ensureBackend();
   if (isMaria && mariaPool) {
+    const [mealCheck] = await mariaPool.execute<mysql.RowDataPacket[]>(
+      `SELECT m.id FROM diet_meals m
+       INNER JOIN diet_days d ON d.id = m.day_id
+       INNER JOIN diet_plans p ON p.id = d.plan_id
+       WHERE m.id = ? AND p.user_id = ? LIMIT 1`,
+      [mealId, safeUserId]
+    );
+    if (mealCheck.length === 0) throw new Error('Pasto non trovato per questo profilo.');
+
     const [rows] = await mariaPool.execute<mysql.RowDataPacket[]>(
-      'SELECT is_done FROM daily_meal_status WHERE date_key = ? AND meal_id = ?',
-      [dateKey, mealId]
+      'SELECT is_done FROM daily_meal_status WHERE user_id = ? AND date_key = ? AND meal_id = ?',
+      [safeUserId, dateKey, mealId]
     );
     const nextVal = rows.length > 0 ? (Boolean(rows[0].is_done) ? 0 : 1) : 1;
     await mariaPool.execute(
-      `INSERT INTO daily_meal_status (date_key, meal_id, is_done) VALUES (?, ?, ?)
+      `INSERT INTO daily_meal_status (user_id, date_key, meal_id, is_done) VALUES (?, ?, ?, ?)
        ON DUPLICATE KEY UPDATE is_done = VALUES(is_done)`,
-      [dateKey, mealId, nextVal]
+      [safeUserId, dateKey, mealId, nextVal]
     );
-    return getAppState();
+    return getAppState(safeUserId);
   }
 
-  const state = readLocalStore();
+  const state = readLocalStore(safeUserId);
   state.dateMealsDone[dateKey] = state.dateMealsDone[dateKey] ?? {};
   const prev = Boolean(state.dateMealsDone[dateKey][mealId]);
   state.dateMealsDone[dateKey][mealId] = !prev;
-  writeLocalStore(state);
-  return state;
+  writeLocalStore(safeUserId, state);
+  return getAppState(safeUserId);
 }
 
 export async function linkMealRecipe(
+  userId: string,
   mealId: string,
   recipeId: string | null,
   rawDateKey?: string
 ): Promise<AppState> {
+  const safeUserId = assertValidUserId(userId);
   const dateKey = normalizeDateKey(rawDateKey);
   const isMaria = await ensureBackend();
   if (isMaria && mariaPool) {
     if (!recipeId) {
-      await mariaPool.execute('DELETE FROM daily_meal_recipes WHERE date_key = ? AND meal_id = ?', [dateKey, mealId]);
-    } else {
       await mariaPool.execute(
-        `INSERT INTO daily_meal_recipes (date_key, meal_id, recipe_id) VALUES (?, ?, ?)
+        'DELETE FROM daily_meal_recipes WHERE user_id = ? AND date_key = ? AND meal_id = ?',
+        [safeUserId, dateKey, mealId]
+      );
+    } else {
+      const [recCheck] = await mariaPool.execute<mysql.RowDataPacket[]>(
+        `SELECT r.id FROM recipes r INNER JOIN diet_plans p ON p.id = r.plan_id WHERE r.id = ? AND p.user_id = ? LIMIT 1`,
+        [recipeId, safeUserId]
+      );
+      if (recCheck.length === 0) throw new Error('Ricetta non trovata per questo profilo.');
+      await mariaPool.execute(
+        `INSERT INTO daily_meal_recipes (user_id, date_key, meal_id, recipe_id) VALUES (?, ?, ?, ?)
          ON DUPLICATE KEY UPDATE recipe_id = VALUES(recipe_id)`,
-        [dateKey, mealId, recipeId]
+        [safeUserId, dateKey, mealId, recipeId]
       );
     }
-    return getAppState();
+    return getAppState(safeUserId);
   }
 
-  const state = readLocalStore();
+  const state = readLocalStore(safeUserId);
   state.dateMealRecipes[dateKey] = state.dateMealRecipes[dateKey] ?? {};
   if (!recipeId) {
     delete state.dateMealRecipes[dateKey][mealId];
   } else {
     state.dateMealRecipes[dateKey][mealId] = recipeId;
   }
-  writeLocalStore(state);
-  return state;
+  writeLocalStore(safeUserId, state);
+  return getAppState(safeUserId);
 }
 
-export async function toggleShoppingCheck(itemKey: string, isChecked: boolean): Promise<AppState> {
+export async function toggleShoppingCheck(userId: string, itemKey: string, isChecked: boolean): Promise<AppState> {
+  const safeUserId = assertValidUserId(userId);
   const isMaria = await ensureBackend();
   if (isMaria && mariaPool) {
     await mariaPool.execute(
-      'INSERT INTO shopping_checks (item_key, is_checked) VALUES (?, ?) ON DUPLICATE KEY UPDATE is_checked = VALUES(is_checked)',
-      [itemKey, isChecked ? 1 : 0]
+      'INSERT INTO shopping_checks (user_id, item_key, is_checked) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE is_checked = VALUES(is_checked)',
+      [safeUserId, itemKey, isChecked ? 1 : 0]
     );
-    return getAppState();
+    return getAppState(safeUserId);
   }
-  const state = readLocalStore();
+  const state = readLocalStore(safeUserId);
   state.shoppingChecks[itemKey] = isChecked;
-  writeLocalStore(state);
-  return state;
+  writeLocalStore(safeUserId, state);
+  return getAppState(safeUserId);
 }
 
-export async function addCustomShoppingItem(input: {
-  name: string;
-  quantity: number;
-  unit: string;
-  category: FoodCategory;
-}): Promise<AppState> {
-  const id = `custom-${crypto.randomBytes(4).toString('hex')}`;
+export async function addCustomShoppingItem(
+  userId: string,
+  input: {
+    name: string;
+    quantity: number;
+    unit: string;
+    category: FoodCategory;
+  }
+): Promise<AppState> {
+  const safeUserId = assertValidUserId(userId);
+  const id = makeShortId('custom');
   const isMaria = await ensureBackend();
   if (isMaria && mariaPool) {
     await mariaPool.execute(
-      'INSERT INTO shopping_custom_items (id, name, quantity, unit, category, is_checked) VALUES (?, ?, ?, ?, ?, 0)',
-      [id, input.name, input.quantity, input.unit, input.category]
+      'INSERT INTO shopping_custom_items (id, user_id, name, quantity, unit, category, is_checked) VALUES (?, ?, ?, ?, ?, ?, 0)',
+      [id, safeUserId, input.name, input.quantity, input.unit, input.category]
     );
-    return getAppState();
+    return getAppState(safeUserId);
   }
-  const state = readLocalStore();
+  const state = readLocalStore(safeUserId);
   state.customShoppingItems.unshift({
     id,
     name: input.name,
@@ -922,96 +1575,115 @@ export async function addCustomShoppingItem(input: {
     category: input.category,
     isChecked: false,
   });
-  writeLocalStore(state);
-  return state;
+  writeLocalStore(safeUserId, state);
+  return getAppState(safeUserId);
 }
 
-export async function toggleCustomShoppingItem(id: string): Promise<AppState> {
-  const isMaria = await ensureBackend();
-  if (isMaria && mariaPool) {
-    await mariaPool.execute('UPDATE shopping_custom_items SET is_checked = IF(is_checked = 1, 0, 1) WHERE id = ?', [id]);
-    return getAppState();
-  }
-  const state = readLocalStore();
-  const target = state.customShoppingItems.find((i) => i.id === id);
-  if (target) target.isChecked = !target.isChecked;
-  writeLocalStore(state);
-  return state;
-}
-
-export async function deleteCustomShoppingItem(id: string): Promise<AppState> {
-  const isMaria = await ensureBackend();
-  if (isMaria && mariaPool) {
-    await mariaPool.execute('DELETE FROM shopping_custom_items WHERE id = ?', [id]);
-    return getAppState();
-  }
-  const state = readLocalStore();
-  state.customShoppingItems = state.customShoppingItems.filter((i) => i.id !== id);
-  writeLocalStore(state);
-  return state;
-}
-
-export async function resetShoppingChecks(): Promise<AppState> {
-  const isMaria = await ensureBackend();
-  if (isMaria && mariaPool) {
-    await mariaPool.query('DELETE FROM shopping_checks');
-    await mariaPool.query('UPDATE shopping_custom_items SET is_checked = 0');
-    return getAppState();
-  }
-  const state = readLocalStore();
-  state.shoppingChecks = {};
-  state.customShoppingItems = state.customShoppingItems.map((i) => ({ ...i, isChecked: false }));
-  writeLocalStore(state);
-  return state;
-}
-
-export async function addMeasurement(input: Omit<BodyMeasurement, 'id'>): Promise<AppState> {
-  const id = `m-${crypto.randomBytes(4).toString('hex')}`;
+export async function toggleCustomShoppingItem(userId: string, id: string): Promise<AppState> {
+  const safeUserId = assertValidUserId(userId);
   const isMaria = await ensureBackend();
   if (isMaria && mariaPool) {
     await mariaPool.execute(
-      `INSERT INTO body_measurements (id, recorded_on, weight_kg, waist_cm, hips_cm, chest_cm, arm_cm, thigh_cm, notes)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [id, input.recordedOn, input.weightKg, input.waistCm, input.hipsCm, input.chestCm, input.armCm, input.thighCm, input.notes]
+      'UPDATE shopping_custom_items SET is_checked = IF(is_checked = 1, 0, 1) WHERE id = ? AND user_id = ?',
+      [id, safeUserId]
     );
-    return getAppState();
+    return getAppState(safeUserId);
   }
-  const state = readLocalStore();
+  const state = readLocalStore(safeUserId);
+  const target = state.customShoppingItems.find((i) => i.id === id);
+  if (target) target.isChecked = !target.isChecked;
+  writeLocalStore(safeUserId, state);
+  return getAppState(safeUserId);
+}
+
+export async function deleteCustomShoppingItem(userId: string, id: string): Promise<AppState> {
+  const safeUserId = assertValidUserId(userId);
+  const isMaria = await ensureBackend();
+  if (isMaria && mariaPool) {
+    await mariaPool.execute(
+      'DELETE FROM shopping_custom_items WHERE id = ? AND user_id = ?',
+      [id, safeUserId]
+    );
+    return getAppState(safeUserId);
+  }
+  const state = readLocalStore(safeUserId);
+  state.customShoppingItems = state.customShoppingItems.filter((i) => i.id !== id);
+  writeLocalStore(safeUserId, state);
+  return getAppState(safeUserId);
+}
+
+export async function resetShoppingChecks(userId: string): Promise<AppState> {
+  const safeUserId = assertValidUserId(userId);
+  const isMaria = await ensureBackend();
+  if (isMaria && mariaPool) {
+    await mariaPool.execute('DELETE FROM shopping_checks WHERE user_id = ?', [safeUserId]);
+    await mariaPool.execute('UPDATE shopping_custom_items SET is_checked = 0 WHERE user_id = ?', [safeUserId]);
+    return getAppState(safeUserId);
+  }
+  const state = readLocalStore(safeUserId);
+  state.shoppingChecks = {};
+  state.customShoppingItems = state.customShoppingItems.map((i) => ({ ...i, isChecked: false }));
+  writeLocalStore(safeUserId, state);
+  return getAppState(safeUserId);
+}
+
+export async function addMeasurement(userId: string, input: Omit<BodyMeasurement, 'id'>): Promise<AppState> {
+  const safeUserId = assertValidUserId(userId);
+  const id = makeShortId('m');
+  const isMaria = await ensureBackend();
+  if (isMaria && mariaPool) {
+    await mariaPool.execute(
+      `INSERT INTO body_measurements (id, user_id, recorded_on, weight_kg, waist_cm, hips_cm, chest_cm, arm_cm, thigh_cm, notes)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [id, safeUserId, input.recordedOn, input.weightKg, input.waistCm, input.hipsCm, input.chestCm, input.armCm, input.thighCm, input.notes]
+    );
+    return getAppState(safeUserId);
+  }
+  const state = readLocalStore(safeUserId);
   state.measurements.push({ id, ...input });
   state.measurements.sort((a, b) => a.recordedOn.localeCompare(b.recordedOn));
-  writeLocalStore(state);
-  return state;
+  writeLocalStore(safeUserId, state);
+  return getAppState(safeUserId);
 }
 
-export async function deleteMeasurement(id: string): Promise<AppState> {
+export async function deleteMeasurement(userId: string, id: string): Promise<AppState> {
+  const safeUserId = assertValidUserId(userId);
   const isMaria = await ensureBackend();
   if (isMaria && mariaPool) {
-    await mariaPool.execute('DELETE FROM body_measurements WHERE id = ?', [id]);
-    return getAppState();
+    await mariaPool.execute('DELETE FROM body_measurements WHERE id = ? AND user_id = ?', [id, safeUserId]);
+    return getAppState(safeUserId);
   }
-  const state = readLocalStore();
+  const state = readLocalStore(safeUserId);
   state.measurements = state.measurements.filter((m) => m.id !== id);
-  writeLocalStore(state);
-  return state;
+  writeLocalStore(safeUserId, state);
+  return getAppState(safeUserId);
 }
 
-export async function updateGoalWeight(goalWeightKg: number | null): Promise<AppState> {
+export async function updateGoalWeight(userId: string, goalWeightKg: number | null): Promise<AppState> {
+  const safeUserId = assertValidUserId(userId);
   const isMaria = await ensureBackend();
   if (isMaria && mariaPool) {
-    await mariaPool.execute('UPDATE diet_plans SET goal_weight_kg = ? WHERE is_active = 1', [goalWeightKg]);
-    return getAppState();
+    await mariaPool.execute(
+      'UPDATE diet_plans SET goal_weight_kg = ? WHERE user_id = ? AND is_active = 1',
+      [goalWeightKg, safeUserId]
+    );
+    return getAppState(safeUserId);
   }
-  const state = readLocalStore();
+  const state = readLocalStore(safeUserId);
   state.plan.goalWeightKg = goalWeightKg;
-  writeLocalStore(state);
-  return state;
+  writeLocalStore(safeUserId, state);
+  return getAppState(safeUserId);
 }
 
-export async function addCustomRecipe(input: Omit<Recipe, 'id'>): Promise<{ state: AppState; recipeId: string }> {
-  const id = `rec-${crypto.randomBytes(4).toString('hex')}`;
+export async function addCustomRecipe(
+  userId: string,
+  input: Omit<Recipe, 'id'>
+): Promise<{ state: AppState; recipeId: string }> {
+  const safeUserId = assertValidUserId(userId);
+  const id = makeShortId('rec');
   const isMaria = await ensureBackend();
   if (isMaria && mariaPool) {
-    const current = await getAppState();
+    const current = await getAppState(safeUserId);
     await mariaPool.execute(
       `INSERT INTO recipes (id, plan_id, title, meal_type, prep_minutes, difficulty, servings, kcal, protein, carbs, fat, image_url, source_type, source_url, description, ingredients_json, steps_json)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -1035,41 +1707,43 @@ export async function addCustomRecipe(input: Omit<Recipe, 'id'>): Promise<{ stat
         JSON.stringify(input.steps),
       ]
     );
-    return { state: await getAppState(), recipeId: id };
+    return { state: await getAppState(safeUserId), recipeId: id };
   }
-  const state = readLocalStore();
+  const state = readLocalStore(safeUserId);
   state.recipes.unshift({ id, ...input });
-  writeLocalStore(state);
-  return { state, recipeId: id };
+  writeLocalStore(safeUserId, state);
+  return { state: await getAppState(safeUserId), recipeId: id };
 }
 
-export async function hideShoppingItem(itemKey: string): Promise<AppState> {
+export async function hideShoppingItem(userId: string, itemKey: string): Promise<AppState> {
+  const safeUserId = assertValidUserId(userId);
   const isMaria = await ensureBackend();
   if (isMaria && mariaPool) {
     await mariaPool.execute(
-      'INSERT INTO shopping_hidden_items (item_key) VALUES (?) ON DUPLICATE KEY UPDATE item_key = VALUES(item_key)',
-      [itemKey]
+      'INSERT INTO shopping_hidden_items (user_id, item_key) VALUES (?, ?) ON DUPLICATE KEY UPDATE item_key = VALUES(item_key)',
+      [safeUserId, itemKey]
     );
-    return getAppState();
+    return getAppState(safeUserId);
   }
-  const state = readLocalStore();
+  const state = readLocalStore(safeUserId);
   if (!state.shoppingHiddenKeys.includes(itemKey)) {
     state.shoppingHiddenKeys.push(itemKey);
   }
-  writeLocalStore(state);
-  return state;
+  writeLocalStore(safeUserId, state);
+  return getAppState(safeUserId);
 }
 
-export async function regenerateShoppingList(): Promise<AppState> {
+export async function regenerateShoppingList(userId: string): Promise<AppState> {
+  const safeUserId = assertValidUserId(userId);
   const isMaria = await ensureBackend();
   if (isMaria && mariaPool) {
-    await mariaPool.query('DELETE FROM shopping_hidden_items');
-    return getAppState();
+    await mariaPool.execute('DELETE FROM shopping_hidden_items WHERE user_id = ?', [safeUserId]);
+    return getAppState(safeUserId);
   }
-  const state = readLocalStore();
+  const state = readLocalStore(safeUserId);
   state.shoppingHiddenKeys = [];
-  writeLocalStore(state);
-  return state;
+  writeLocalStore(safeUserId, state);
+  return getAppState(safeUserId);
 }
 
 function jsWeekdayToMondayIndex(date: Date): number {
@@ -1091,8 +1765,9 @@ function buildDefaultWeekKeys(): string[] {
   return keys;
 }
 
-export async function generateShoppingListSnapshot(rawDateKeys?: string[]): Promise<AppState> {
-  const current = await getAppState();
+export async function generateShoppingListSnapshot(userId: string, rawDateKeys?: string[]): Promise<AppState> {
+  const safeUserId = assertValidUserId(userId);
+  const current = await getAppState(safeUserId);
   const dateKeys =
     Array.isArray(rawDateKeys) && rawDateKeys.length > 0
       ? rawDateKeys.filter((k) => /^\d{4}-\d{2}-\d{2}$/.test(k)).slice(0, 14)
@@ -1133,7 +1808,7 @@ export async function generateShoppingListSnapshot(rawDateKeys?: string[]): Prom
   const generated = Array.from(map.values())
     .sort((a, b) => a.name.localeCompare(b.name, 'it'))
     .map((item, idx): ShoppingListItem => ({
-      id: `plan-${crypto.randomBytes(4).toString('hex')}`,
+      id: makeShortId('plan'),
       name: item.name,
       quantity: item.quantity,
       unit: item.unit,
@@ -1148,22 +1823,24 @@ export async function generateShoppingListSnapshot(rawDateKeys?: string[]): Prom
     const conn = await mariaPool.getConnection();
     try {
       await conn.beginTransaction();
-      await conn.query("DELETE FROM shopping_items WHERE source = 'plan'");
-      const [customRows] = await conn.query<mysql.RowDataPacket[]>(
-        "SELECT id FROM shopping_items WHERE source = 'custom' ORDER BY sort_order ASC, created_at ASC"
+      await conn.execute("DELETE FROM shopping_items WHERE user_id = ? AND source = 'plan'", [safeUserId]);
+      const [customRows] = await conn.execute<mysql.RowDataPacket[]>(
+        "SELECT id FROM shopping_items WHERE user_id = ? AND source = 'custom' ORDER BY sort_order ASC, created_at ASC",
+        [safeUserId]
       );
       for (const item of generated) {
         await conn.execute(
-          `INSERT INTO shopping_items (id, name, quantity, unit, category, is_checked, sort_order, source)
-           VALUES (?, ?, ?, ?, ?, 0, ?, 'plan')`,
-          [item.id, item.name, item.quantity, item.unit, item.category, item.sortOrder]
+          `INSERT INTO shopping_items (id, user_id, name, quantity, unit, category, is_checked, sort_order, source)
+           VALUES (?, ?, ?, ?, ?, ?, 0, ?, 'plan')`,
+          [item.id, safeUserId, item.name, item.quantity, item.unit, item.category, item.sortOrder]
         );
       }
       let nextOrder = generated.length;
       for (const row of customRows) {
-        await conn.execute('UPDATE shopping_items SET sort_order = ? WHERE id = ?', [
+        await conn.execute('UPDATE shopping_items SET sort_order = ? WHERE id = ? AND user_id = ?', [
           nextOrder,
           String(row.id),
+          safeUserId,
         ]);
         nextOrder += 1;
       }
@@ -1174,25 +1851,29 @@ export async function generateShoppingListSnapshot(rawDateKeys?: string[]): Prom
     } finally {
       conn.release();
     }
-    return getAppState();
+    return getAppState(safeUserId);
   }
 
-  const state = readLocalStore();
+  const state = readLocalStore(safeUserId);
   const keptCustom = state.shoppingItems
     .filter((i) => i.source === 'custom')
     .map((i, idx) => ({ ...i, sortOrder: generated.length + idx }));
   state.shoppingItems = [...generated, ...keptCustom];
-  writeLocalStore(state);
-  return state;
+  writeLocalStore(safeUserId, state);
+  return getAppState(safeUserId);
 }
 
-export async function addShoppingItem(input: {
-  name: string;
-  quantity: number;
-  unit: string;
-  category: FoodCategory;
-  source?: 'plan' | 'custom';
-}): Promise<AppState> {
+export async function addShoppingItem(
+  userId: string,
+  input: {
+    name: string;
+    quantity: number;
+    unit: string;
+    category: FoodCategory;
+    source?: 'plan' | 'custom';
+  }
+): Promise<AppState> {
+  const safeUserId = assertValidUserId(userId);
   const source = input.source === 'plan' ? 'plan' : 'custom';
   const parts = splitCompoundFoodName(input.name);
   const shareQty = roundShoppingQty(input.quantity / Math.max(1, parts.length));
@@ -1202,8 +1883,9 @@ export async function addShoppingItem(input: {
     const conn = await mariaPool.getConnection();
     try {
       await conn.beginTransaction();
-      const [existingRows] = await conn.query<mysql.RowDataPacket[]>(
-        'SELECT id, name, quantity, unit, sort_order FROM shopping_items ORDER BY sort_order ASC'
+      const [existingRows] = await conn.execute<mysql.RowDataPacket[]>(
+        'SELECT id, name, quantity, unit, sort_order FROM shopping_items WHERE user_id = ? ORDER BY sort_order ASC',
+        [safeUserId]
       );
       const existingByKey = new Map<string, { id: string; quantity: number }>();
       let maxOrder = -1;
@@ -1221,18 +1903,18 @@ export async function addShoppingItem(input: {
         if (match) {
           const nextQty = roundShoppingQty(match.quantity + shareQty);
           await conn.execute(
-            'UPDATE shopping_items SET quantity = ?, is_checked = 0 WHERE id = ?',
-            [nextQty, match.id]
+            'UPDATE shopping_items SET quantity = ?, is_checked = 0 WHERE id = ? AND user_id = ?',
+            [nextQty, match.id, safeUserId]
           );
           match.quantity = nextQty;
         } else {
-          const id = `item-${crypto.randomBytes(4).toString('hex')}`;
+          const id = makeShortId('item');
           maxOrder += 1;
           const cat = inferCategory(partName, input.category);
           await conn.execute(
-            `INSERT INTO shopping_items (id, name, quantity, unit, category, is_checked, sort_order, source)
-             VALUES (?, ?, ?, ?, ?, 0, ?, ?)`,
-            [id, partName, shareQty, input.unit, cat, maxOrder, source]
+            `INSERT INTO shopping_items (id, user_id, name, quantity, unit, category, is_checked, sort_order, source)
+             VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+            [id, safeUserId, partName, shareQty, input.unit, cat, maxOrder, source]
           );
           existingByKey.set(key, { id, quantity: shareQty });
         }
@@ -1244,10 +1926,10 @@ export async function addShoppingItem(input: {
     } finally {
       conn.release();
     }
-    return getAppState();
+    return getAppState(safeUserId);
   }
 
-  const state = readLocalStore();
+  const state = readLocalStore(safeUserId);
   let maxOrder = state.shoppingItems.reduce((m, i) => Math.max(m, i.sortOrder), -1);
   for (const partName of parts) {
     const key = normalizeShoppingKey(partName, input.unit);
@@ -1258,7 +1940,7 @@ export async function addShoppingItem(input: {
     } else {
       maxOrder += 1;
       state.shoppingItems.push({
-        id: `item-${crypto.randomBytes(4).toString('hex')}`,
+        id: makeShortId('item'),
         name: partName,
         quantity: shareQty,
         unit: input.unit,
@@ -1269,12 +1951,13 @@ export async function addShoppingItem(input: {
       });
     }
   }
-  writeLocalStore(state);
-  return state;
+  writeLocalStore(safeUserId, state);
+  return getAppState(safeUserId);
 }
 
-export async function normalizeShoppingListItems(): Promise<AppState> {
-  const current = await getAppState();
+export async function normalizeShoppingListItems(userId: string): Promise<AppState> {
+  const safeUserId = assertValidUserId(userId);
+  const current = await getAppState(safeUserId);
   const ordered = [...current.shoppingItems].sort((a, b) => a.sortOrder - b.sortOrder);
   const mergedMap = new Map<string, ShoppingListItem>();
   const result: ShoppingListItem[] = [];
@@ -1290,7 +1973,7 @@ export async function normalizeShoppingListItems(): Promise<AppState> {
         existing.isChecked = existing.isChecked && item.isChecked;
       } else {
         const entry: ShoppingListItem = {
-          id: parts.length === 1 ? item.id : `item-${crypto.randomBytes(4).toString('hex')}`,
+          id: parts.length === 1 ? item.id : makeShortId('item'),
           name: partName,
           quantity: shareQty,
           unit: item.unit,
@@ -1310,13 +1993,13 @@ export async function normalizeShoppingListItems(): Promise<AppState> {
     const conn = await mariaPool.getConnection();
     try {
       await conn.beginTransaction();
-      await conn.query('DELETE FROM shopping_items');
+      await conn.execute('DELETE FROM shopping_items WHERE user_id = ?', [safeUserId]);
       for (let i = 0; i < result.length; i += 1) {
         const item = result[i];
         await conn.execute(
-          `INSERT INTO shopping_items (id, name, quantity, unit, category, is_checked, sort_order, source)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-          [item.id, item.name, item.quantity, item.unit, item.category, item.isChecked ? 1 : 0, i, item.source]
+          `INSERT INTO shopping_items (id, user_id, name, quantity, unit, category, is_checked, sort_order, source)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [item.id, safeUserId, item.name, item.quantity, item.unit, item.category, item.isChecked ? 1 : 0, i, item.source]
         );
       }
       await conn.commit();
@@ -1326,78 +2009,83 @@ export async function normalizeShoppingListItems(): Promise<AppState> {
     } finally {
       conn.release();
     }
-    return getAppState();
+    return getAppState(safeUserId);
   }
 
-  const state = readLocalStore();
+  const state = readLocalStore(safeUserId);
   state.shoppingItems = result;
-  writeLocalStore(state);
-  return state;
+  writeLocalStore(safeUserId, state);
+  return getAppState(safeUserId);
 }
 
-export async function toggleShoppingItem(id: string): Promise<AppState> {
+export async function toggleShoppingItem(userId: string, id: string): Promise<AppState> {
+  const safeUserId = assertValidUserId(userId);
   const isMaria = await ensureBackend();
   if (isMaria && mariaPool) {
     await mariaPool.execute(
-      'UPDATE shopping_items SET is_checked = IF(is_checked = 1, 0, 1) WHERE id = ?',
-      [id]
+      'UPDATE shopping_items SET is_checked = IF(is_checked = 1, 0, 1) WHERE id = ? AND user_id = ?',
+      [id, safeUserId]
     );
-    return getAppState();
+    return getAppState(safeUserId);
   }
-  const state = readLocalStore();
+  const state = readLocalStore(safeUserId);
   const target = state.shoppingItems.find((i) => i.id === id);
   if (target) target.isChecked = !target.isChecked;
-  writeLocalStore(state);
-  return state;
+  writeLocalStore(safeUserId, state);
+  return getAppState(safeUserId);
 }
 
-export async function deleteShoppingItem(id: string): Promise<AppState> {
+export async function deleteShoppingItem(userId: string, id: string): Promise<AppState> {
+  const safeUserId = assertValidUserId(userId);
   const isMaria = await ensureBackend();
   if (isMaria && mariaPool) {
-    await mariaPool.execute('DELETE FROM shopping_items WHERE id = ?', [id]);
-    return getAppState();
+    await mariaPool.execute('DELETE FROM shopping_items WHERE id = ? AND user_id = ?', [id, safeUserId]);
+    return getAppState(safeUserId);
   }
-  const state = readLocalStore();
+  const state = readLocalStore(safeUserId);
   state.shoppingItems = state.shoppingItems.filter((i) => i.id !== id);
-  writeLocalStore(state);
-  return state;
+  writeLocalStore(safeUserId, state);
+  return getAppState(safeUserId);
 }
 
-export async function clearShoppingList(): Promise<AppState> {
+export async function clearShoppingList(userId: string): Promise<AppState> {
+  const safeUserId = assertValidUserId(userId);
   const isMaria = await ensureBackend();
   if (isMaria && mariaPool) {
-    await mariaPool.query('DELETE FROM shopping_items');
-    await mariaPool.query('DELETE FROM shopping_custom_items');
-    await mariaPool.query('DELETE FROM shopping_checks');
-    await mariaPool.query('DELETE FROM shopping_hidden_items');
-    return getAppState();
+    await mariaPool.execute('DELETE FROM shopping_items WHERE user_id = ?', [safeUserId]);
+    await mariaPool.execute('DELETE FROM shopping_custom_items WHERE user_id = ?', [safeUserId]);
+    await mariaPool.execute('DELETE FROM shopping_checks WHERE user_id = ?', [safeUserId]);
+    await mariaPool.execute('DELETE FROM shopping_hidden_items WHERE user_id = ?', [safeUserId]);
+    return getAppState(safeUserId);
   }
-  const state = readLocalStore();
+  const state = readLocalStore(safeUserId);
   state.shoppingItems = [];
   state.customShoppingItems = [];
   state.shoppingChecks = {};
   state.shoppingHiddenKeys = [];
-  writeLocalStore(state);
-  return state;
+  writeLocalStore(safeUserId, state);
+  return getAppState(safeUserId);
 }
 
-export async function resetShoppingItemChecks(): Promise<AppState> {
+export async function resetShoppingItemChecks(userId: string): Promise<AppState> {
+  const safeUserId = assertValidUserId(userId);
   const isMaria = await ensureBackend();
   if (isMaria && mariaPool) {
-    await mariaPool.query('UPDATE shopping_items SET is_checked = 0');
-    await mariaPool.query('DELETE FROM shopping_checks');
-    await mariaPool.query('UPDATE shopping_custom_items SET is_checked = 0');
-    return getAppState();
+    await mariaPool.execute('UPDATE shopping_items SET is_checked = 0 WHERE user_id = ?', [safeUserId]);
+    await mariaPool.execute('DELETE FROM shopping_checks WHERE user_id = ?', [safeUserId]);
+    await mariaPool.execute('UPDATE shopping_custom_items SET is_checked = 0 WHERE user_id = ?', [safeUserId]);
+    return getAppState(safeUserId);
   }
-  const state = readLocalStore();
+  const state = readLocalStore(safeUserId);
   state.shoppingItems = state.shoppingItems.map((i) => ({ ...i, isChecked: false }));
   state.shoppingChecks = {};
   state.customShoppingItems = state.customShoppingItems.map((i) => ({ ...i, isChecked: false }));
-  writeLocalStore(state);
-  return state;
+  writeLocalStore(safeUserId, state);
+  return getAppState(safeUserId);
 }
 
-export async function reorderShoppingItems(orderedIds: string[]): Promise<AppState> {
+export async function reorderShoppingItems(userId: string, orderedIds: string[]): Promise<AppState> {
+  const safeUserId = assertValidUserId(userId);
   const cleanIds = orderedIds.filter((id) => typeof id === 'string' && id.trim().length > 0);
   const isMaria = await ensureBackend();
   if (isMaria && mariaPool) {
@@ -1405,9 +2093,10 @@ export async function reorderShoppingItems(orderedIds: string[]): Promise<AppSta
     try {
       await conn.beginTransaction();
       for (let idx = 0; idx < cleanIds.length; idx += 1) {
-        await conn.execute('UPDATE shopping_items SET sort_order = ? WHERE id = ?', [
+        await conn.execute('UPDATE shopping_items SET sort_order = ? WHERE id = ? AND user_id = ?', [
           idx,
           cleanIds[idx],
+          safeUserId,
         ]);
       }
       await conn.commit();
@@ -1417,10 +2106,10 @@ export async function reorderShoppingItems(orderedIds: string[]): Promise<AppSta
     } finally {
       conn.release();
     }
-    return getAppState();
+    return getAppState(safeUserId);
   }
 
-  const state = readLocalStore();
+  const state = readLocalStore(safeUserId);
   const orderMap = new Map<string, number>();
   cleanIds.forEach((id, idx) => orderMap.set(id, idx));
   let tail = cleanIds.length;
@@ -1430,18 +2119,28 @@ export async function reorderShoppingItems(orderedIds: string[]): Promise<AppSta
       sortOrder: orderMap.has(item.id) ? (orderMap.get(item.id) as number) : tail++,
     }))
     .sort((a, b) => a.sortOrder - b.sortOrder);
-  writeLocalStore(state);
-  return state;
+  writeLocalStore(safeUserId, state);
+  return getAppState(safeUserId);
 }
 
-export async function deleteRecipe(recipeId: string): Promise<AppState> {
+export async function deleteRecipe(userId: string, recipeId: string): Promise<AppState> {
+  const safeUserId = assertValidUserId(userId);
   const isMaria = await ensureBackend();
   if (isMaria && mariaPool) {
-    await mariaPool.execute('DELETE FROM daily_meal_recipes WHERE recipe_id = ?', [recipeId]);
-    await mariaPool.execute('DELETE FROM recipes WHERE id = ?', [recipeId]);
-    return getAppState();
+    const [recCheck] = await mariaPool.execute<mysql.RowDataPacket[]>(
+      `SELECT r.id FROM recipes r INNER JOIN diet_plans p ON p.id = r.plan_id WHERE r.id = ? AND p.user_id = ? LIMIT 1`,
+      [recipeId, safeUserId]
+    );
+    if (recCheck.length > 0) {
+      await mariaPool.execute('DELETE FROM daily_meal_recipes WHERE user_id = ? AND recipe_id = ?', [
+        safeUserId,
+        recipeId,
+      ]);
+      await mariaPool.execute('DELETE FROM recipes WHERE id = ?', [recipeId]);
+    }
+    return getAppState(safeUserId);
   }
-  const state = readLocalStore();
+  const state = readLocalStore(safeUserId);
   state.recipes = state.recipes.filter((r) => r.id !== recipeId);
   for (const dk of Object.keys(state.dateMealRecipes)) {
     const map = state.dateMealRecipes[dk];
@@ -1451,11 +2150,12 @@ export async function deleteRecipe(recipeId: string): Promise<AppState> {
       }
     }
   }
-  writeLocalStore(state);
-  return state;
+  writeLocalStore(safeUserId, state);
+  return getAppState(safeUserId);
 }
 
 export async function updateRecipeDetails(
+  userId: string,
   recipeId: string,
   patch: {
     description?: string;
@@ -1464,31 +2164,37 @@ export async function updateRecipeDetails(
     steps?: string[];
   }
 ): Promise<AppState> {
+  const safeUserId = assertValidUserId(userId);
   const isMaria = await ensureBackend();
   if (isMaria && mariaPool) {
-    const current = await getAppState();
+    const current = await getAppState(safeUserId);
     const target = current.recipes.find((r) => r.id === recipeId);
     if (!target) throw new Error('Ricetta non trovata.');
     await mariaPool.execute(
-      `UPDATE recipes SET description = ?, prep_minutes = ?, ingredients_json = ?, steps_json = ? WHERE id = ?`,
+      `UPDATE recipes r
+       INNER JOIN diet_plans p ON p.id = r.plan_id
+       SET r.description = ?, r.prep_minutes = ?, r.ingredients_json = ?, r.steps_json = ?
+       WHERE r.id = ? AND p.user_id = ?`,
       [
         patch.description ?? target.description,
         patch.prepMinutes ?? target.prepMinutes,
         JSON.stringify(patch.ingredients ?? target.ingredients),
         JSON.stringify(patch.steps ?? target.steps),
         recipeId,
+        safeUserId,
       ]
     );
-    return getAppState();
+    return getAppState(safeUserId);
   }
-  const state = readLocalStore();
+  const state = readLocalStore(safeUserId);
   const target = state.recipes.find((r) => r.id === recipeId);
   if (!target) throw new Error('Ricetta non trovata.');
   if (patch.description !== undefined) target.description = patch.description;
   if (patch.prepMinutes !== undefined) target.prepMinutes = patch.prepMinutes;
   if (patch.ingredients !== undefined) target.ingredients = patch.ingredients;
   if (patch.steps !== undefined) target.steps = patch.steps;
-  writeLocalStore(state);
-  return state;
+  writeLocalStore(safeUserId, state);
+  return getAppState(safeUserId);
 }
 
+export { DEFAULT_STORE_PATH };

@@ -1,4 +1,4 @@
--- Schema MariaDB 10+ per Tavola (Synology NAS)
+-- Schema MariaDB 10+ per NutriPiano Web (Synology NAS)
 -- Charset consigliato: utf8mb4_unicode_ci
 
 CREATE DATABASE IF NOT EXISTS `tavola_dieta`
@@ -7,8 +7,28 @@ CREATE DATABASE IF NOT EXISTS `tavola_dieta`
 
 USE `tavola_dieta`;
 
+CREATE TABLE IF NOT EXISTS `app_users` (
+  `id` VARCHAR(64) NOT NULL,
+  `name` VARCHAR(100) NOT NULL,
+  `pin_hash` VARCHAR(255) DEFAULT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `app_user_sessions` (
+  `token_hash` VARCHAR(64) NOT NULL,
+  `user_id` VARCHAR(64) NOT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`token_hash`),
+  KEY `idx_user_sessions_user` (`user_id`),
+  CONSTRAINT `fk_sessions_user` FOREIGN KEY (`user_id`) REFERENCES `app_users` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+INSERT IGNORE INTO `app_users` (`id`, `name`, `pin_hash`) VALUES ('default', 'Profilo principale', NULL);
+
 CREATE TABLE IF NOT EXISTS `diet_plans` (
   `id` VARCHAR(64) NOT NULL,
+  `user_id` VARCHAR(64) NOT NULL DEFAULT 'default',
   `name` VARCHAR(160) NOT NULL,
   `goal_note` VARCHAR(255) DEFAULT NULL,
   `target_kcal` INT DEFAULT NULL,
@@ -18,7 +38,8 @@ CREATE TABLE IF NOT EXISTS `diet_plans` (
   `goal_weight_kg` DECIMAL(5,2) DEFAULT NULL,
   `is_active` TINYINT(1) NOT NULL DEFAULT 1,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  PRIMARY KEY (`id`)
+  PRIMARY KEY (`id`),
+  KEY `idx_plans_user` (`user_id`, `is_active`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS `diet_days` (
@@ -108,55 +129,63 @@ CREATE TABLE IF NOT EXISTS `recipes` (
 
 -- Stati per singola data del calendario (es. 2026-12-22)
 CREATE TABLE IF NOT EXISTS `daily_food_swaps` (
+  `user_id` VARCHAR(64) NOT NULL DEFAULT 'default',
   `date_key` DATE NOT NULL,
   `food_id` VARCHAR(64) NOT NULL,
   `alternative_id` VARCHAR(64) DEFAULT NULL,
   `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-  PRIMARY KEY (`date_key`, `food_id`)
+  PRIMARY KEY (`user_id`, `date_key`, `food_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS `daily_meal_status` (
+  `user_id` VARCHAR(64) NOT NULL DEFAULT 'default',
   `date_key` DATE NOT NULL,
   `meal_id` VARCHAR(64) NOT NULL,
   `is_done` TINYINT(1) NOT NULL DEFAULT 0,
   `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-  PRIMARY KEY (`date_key`, `meal_id`)
+  PRIMARY KEY (`user_id`, `date_key`, `meal_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS `daily_meal_recipes` (
+  `user_id` VARCHAR(64) NOT NULL DEFAULT 'default',
   `date_key` DATE NOT NULL,
   `meal_id` VARCHAR(64) NOT NULL,
   `recipe_id` VARCHAR(64) NOT NULL,
   `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-  PRIMARY KEY (`date_key`, `meal_id`)
+  PRIMARY KEY (`user_id`, `date_key`, `meal_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS `shopping_checks` (
+  `user_id` VARCHAR(64) NOT NULL DEFAULT 'default',
   `item_key` VARCHAR(191) NOT NULL,
   `is_checked` TINYINT(1) NOT NULL DEFAULT 0,
   `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-  PRIMARY KEY (`item_key`)
+  PRIMARY KEY (`user_id`, `item_key`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS `shopping_hidden_items` (
+  `user_id` VARCHAR(64) NOT NULL DEFAULT 'default',
   `item_key` VARCHAR(191) NOT NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  PRIMARY KEY (`item_key`)
+  PRIMARY KEY (`user_id`, `item_key`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS `shopping_custom_items` (
   `id` VARCHAR(64) NOT NULL,
+  `user_id` VARCHAR(64) NOT NULL DEFAULT 'default',
   `name` VARCHAR(160) NOT NULL,
   `quantity` DECIMAL(8,2) NOT NULL DEFAULT 1,
   `unit` VARCHAR(32) NOT NULL DEFAULT 'pz',
   `category` VARCHAR(64) NOT NULL DEFAULT 'Altro',
   `is_checked` TINYINT(1) NOT NULL DEFAULT 0,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  PRIMARY KEY (`id`)
+  PRIMARY KEY (`id`),
+  KEY `idx_custom_shopping_user` (`user_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS `shopping_items` (
   `id` VARCHAR(64) NOT NULL,
+  `user_id` VARCHAR(64) NOT NULL DEFAULT 'default',
   `name` VARCHAR(160) NOT NULL,
   `quantity` DECIMAL(8,2) NOT NULL DEFAULT 1,
   `unit` VARCHAR(32) NOT NULL DEFAULT 'pz',
@@ -166,11 +195,12 @@ CREATE TABLE IF NOT EXISTS `shopping_items` (
   `source` VARCHAR(16) NOT NULL DEFAULT 'custom',
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`),
-  KEY `idx_shopping_items_order` (`sort_order`)
+  KEY `idx_shopping_items_order` (`user_id`, `sort_order`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS `body_measurements` (
   `id` VARCHAR(64) NOT NULL,
+  `user_id` VARCHAR(64) NOT NULL DEFAULT 'default',
   `recorded_on` DATE NOT NULL,
   `weight_kg` DECIMAL(5,2) NOT NULL,
   `waist_cm` DECIMAL(5,1) DEFAULT NULL,
@@ -181,5 +211,5 @@ CREATE TABLE IF NOT EXISTS `body_measurements` (
   `notes` VARCHAR(255) DEFAULT NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`),
-  KEY `idx_measurements_date` (`recorded_on`)
+  KEY `idx_measurements_date` (`user_id`, `recorded_on`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

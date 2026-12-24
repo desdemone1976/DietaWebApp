@@ -30,7 +30,7 @@ const FALLBACK_IMAGES: Record<string, string> = {
 };
 
 function makeId(prefix: string): string {
-  return `${prefix}-${crypto.randomBytes(4).toString('hex')}`;
+  return `${prefix}-${crypto.randomBytes(6).toString('hex')}`;
 }
 
 function asString(value: unknown, fallback = '', maxLen = 250): string {

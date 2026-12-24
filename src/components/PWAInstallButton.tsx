@@ -52,7 +52,7 @@ export function PWAInstallButton({ variant = 'default' }: PWAInstallButtonProps)
             <div className="w-10 h-1 bg-[#D4DAD6] rounded-full mx-auto mb-4 sm:hidden" />
             <div className="flex items-start justify-between gap-4">
               <div>
-                <h3 className="text-xl font-semibold text-[#151A17]">Installa Tavola sul telefono</h3>
+                <h3 className="text-xl font-semibold text-[#151A17]">Installa NutriPiano sul telefono</h3>
                 <p className="mt-1 text-sm text-[#5A655E]">
                   Accedi alla dieta e alla lista della spesa come una vera app, anche offline.
                 </p>

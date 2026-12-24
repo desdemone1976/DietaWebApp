@@ -12,6 +12,7 @@ import {
   Youtube,
 } from 'lucide-react';
 import type { Recipe, RecipeSourceType } from '../types/diet.ts';
+import { getAuthHeaders } from '../lib/apiClient.ts';
 import { extractYouTubeVideoId, isSafeHttpUrl } from '../lib/calendar.ts';
 import { DishPhoto } from './DishPhoto.tsx';
 
@@ -208,7 +209,7 @@ export function RecipesView({
     try {
       const res = await fetch('/api/ai/extract-recipe', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ url, title: formTitle.trim() || undefined }),
       });
       const data = await res.json().catch(() => ({}));

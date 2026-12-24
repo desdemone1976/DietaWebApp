@@ -15,8 +15,8 @@ export default defineConfig(() => {
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
         manifest: {
           id: '/',
-          name: 'Tavola — Dieta, Ricette e Spesa',
-          short_name: 'Tavola',
+          name: 'NutriPiano',
+          short_name: 'NutriPiano',
           description: 'Gestione personale della dieta con sostituzioni alimenti, ricette, lista della spesa e progressi.',
           theme_color: '#1F6F4E',
           background_color: '#F7F8F7',
@@ -71,7 +71,7 @@ export default defineConfig(() => {
               urlPattern: /\/api\/state$/i,
               handler: 'NetworkFirst',
               options: {
-                cacheName: 'tavola-api-state',
+                cacheName: 'nutripiano-api-state',
                 networkTimeoutSeconds: 3,
                 expiration: {maxEntries: 2, maxAgeSeconds: 60 * 60 * 24 * 7},
                 cacheableResponse: {statuses: [0, 200]},

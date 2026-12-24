@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { ExternalLink, Globe, Search, Sparkles, Unlink, X, Youtube } from 'lucide-react';
 import type { ActiveFoodSnapshot, DietMeal, Recipe, RecipeSourceType, WebRecipeCandidate } from '../types/diet.ts';
+import { getAuthHeaders } from '../lib/apiClient.ts';
 
 interface MealRecipeModalProps {
   meal: DietMeal;
@@ -124,7 +125,7 @@ const MEAL_FILTER_OPTIONS = ['Tutte', 'Colazione', 'Spuntino', 'Pranzo', 'Merend
     try {
       const res = await fetch('/api/ai/search-recipes', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           query: webQuery.trim(),
           mealType: meal.mealType,

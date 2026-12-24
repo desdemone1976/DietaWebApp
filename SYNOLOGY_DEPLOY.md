@@ -1,10 +1,10 @@
 # Deploy su Synology NAS con MariaDB 10
 
-Questa guida spiega passo passo come portare **Tavola** sul tuo Synology NAS (DSM 7.x), collegarla al database **MariaDB 10** residente sul NAS e installarla come **PWA** su Android e iPhone.
+Questa guida spiega passo passo come portare **NutriPiano Web** sul tuo Synology NAS (DSM 7.x), collegarla al database **MariaDB 10** residente sul NAS e installarla come **PWA** (**NutriPiano**) su Android e iPhone.
 
 ## 1. Esportare il progetto e i tuoi dati attuali
 
-1. **Dati della dieta**: nell'app attuale apri **Dati → Esporta JSON** e salva il file `tavola-piano-dieta.json` (potrai reimportarlo sul NAS appena avviata l'app).
+1. **Dati della dieta**: nell'app attuale apri **Dati → Esporta JSON** e salva il file `nutripiano-piano-dieta.json` (potrai reimportarlo sul NAS appena avviata l'app).
 2. **Codice sorgente**: scarica il progetto (ZIP o sincronizzazione GitHub) ed estrailo in una cartella sul NAS, ad esempio `/volume1/docker/tavola`.
    - Assicurati che nella cartella siano presenti `Dockerfile`, `docker-compose.yml`, `package.json`, `server.ts`, `server/`, `src/`, `public/` e `database/schema.sql`.
    - Crea anche una cartella vuota chiamata **`data`** dentro `/volume1/docker/tavola` (richiesta da Container Manager per il volume `./data:/app/data`).
@@ -17,7 +17,7 @@ Questa guida spiega passo passo come portare **Tavola** sul tuo Synology NAS (DS
    - Annota la porta (di solito `3306`).
    - Spunta **Abilita connessione TCP/IP** e salva.
 3. Apri **phpMyAdmin**, accedi come `root` e:
-   - Vai su **Importa** e carica il file `database/schema.sql` (crea il database `tavola_dieta` e tutte le tabelle).
+   - Vai su **Importa** e carica il file `database/schema.sql` (crea il database `tavola_dieta` e tutte le tabelle, inclusa la gestione multi-utente).
    - Vai su **Account utente → Aggiungi account utente** e crea un utente dedicato (es. `tavola_user`) con:
      - **Nome host**: `%` (necessario perché il container Docker ha un IP interno diverso da `localhost`) oppure la subnet Docker (es. `172.%`).
      - **Privilegi** solo sul database `tavola_dieta`: `SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX`.
@@ -51,9 +51,9 @@ GEMINI_API_KEY=LA_TUA_CHIAVE_GEMINI
    - **Origine**: *Usa `docker-compose.yml` esistente*
 3. Completa la procedura guidata e attendi la compilazione dell'immagine (la prima volta richiede 1–3 minuti).
 4. Apri `http://192.168.1.10:3000` dal browser e controlla nella scheda **Dati** che risulti connesso a **MariaDB** (in caso di errore, controlla i log in **Container Manager → Container → tavola-dieta → Registro**).
-5. Se avevi esportato `tavola-piano-dieta.json`, vai su **Dati → Importa JSON** per caricare il tuo piano, le ricette e le misurazioni.
+5. Se avevi esportato `nutripiano-piano-dieta.json`, vai su **Dati → Importa JSON** per caricare il tuo piano, le ricette e le misurazioni.
 
-> **Nota**: all'avvio il server crea/aggiorna automaticamente anche le tabelle mancanti (inclusa `shopping_items`) e, se il database è vuoto, inserisce un piano d'esempio iniziale.
+> **Nota**: all'avvio il server crea e aggiorna automaticamente tutte le tabelle mancanti (incluse `app_users`, `app_user_sessions`, `shopping_items` e la colonna `user_id` sulle installazioni precedenti). Tutti i dati già presenti restano conservati nel **Profilo principale** (`default`).
 
 ## 5. Abilitare HTTPS e installare la PWA su cellulare
 

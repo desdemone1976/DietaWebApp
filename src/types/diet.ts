@@ -127,8 +127,16 @@ export interface WebRecipeCandidate {
   snippet?: string;
 }
 
+export interface AppUser {
+  id: string;
+  name: string;
+  hasPin: boolean;
+  createdAt: string;
+}
+
 export interface AppState {
   storageMode: 'mariadb' | 'local';
+  currentUser?: AppUser;
   plan: DietPlan;
   days: DietDay[];
   dateSwaps: Record<string, Record<string, string | null>>;

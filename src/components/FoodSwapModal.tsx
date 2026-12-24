@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Plus, RotateCcw, Search, Sparkles, X } from 'lucide-react';
 import type { DietFood, FoodAlternative } from '../types/diet.ts';
+import { getAuthHeaders } from '../lib/apiClient.ts';
 
 interface SuggestedAlt {
   name: string;
@@ -89,7 +90,7 @@ export function FoodSwapModal({
     try {
       const res = await fetch('/api/ai/alternatives', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           foodName: food.name,
           quantity: food.quantity,

@@ -1,11 +1,29 @@
-import { useRef, useState } from 'react';
-import { Check, Copy, Database, Download, FileJson, Upload } from 'lucide-react';
-import type { AppState } from '../types/diet.ts';
+import { useEffect, useRef, useState } from 'react';
+import {
+  Check,
+  Copy,
+  Database,
+  Download,
+  FileJson,
+  Lock,
+  Trash2,
+  Unlock,
+  Upload,
+  UserCheck,
+  Users,
+} from 'lucide-react';
+import type { AppState, AppUser } from '../types/diet.ts';
+import { getAuthHeaders } from '../lib/apiClient.ts';
 import { PWAInstallButton } from './PWAInstallButton.tsx';
 
 interface DataSettingsViewProps {
   state: AppState;
+  users: AppUser[];
+  activeUser: AppUser;
   onImportJson: (parsed: unknown) => Promise<void>;
+  onSwitchUserClick: () => void;
+  onUpdateProfile: (patch: { name?: string; pin?: string; removePin?: boolean }) => Promise<void>;
+  onDeleteProfile: (userId: string) => Promise<void>;
 }
 
 const CHATGPT_PROMPT = `Trasforma la mia dieta in un file JSON valido in italiano con questa struttura esatta (restituisci solo il JSON):
@@ -77,12 +95,34 @@ const CHATGPT_PROMPT = `Trasforma la mia dieta in un file JSON valido in italian
   ]
 }`;
 
-export function DataSettingsView({ state, onImportJson }: DataSettingsViewProps) {
+export function DataSettingsView({
+  state,
+  users,
+  activeUser,
+  onImportJson,
+  onSwitchUserClick,
+  onUpdateProfile,
+  onDeleteProfile,
+}: DataSettingsViewProps) {
   const fileRef = useRef<HTMLInputElement | null>(null);
   const [jsonText, setJsonText] = useState('');
   const [importing, setImporting] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [copiedPrompt, setCopiedPrompt] = useState(false);
+
+  const [profileName, setProfileName] = useState(activeUser.name);
+  const [newPin, setNewPin] = useState('');
+  const [profileBusy, setProfileBusy] = useState(false);
+  const [profileFeedback, setProfileFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [confirmDeleteSelf, setConfirmDeleteSelf] = useState(false);
+
+  useEffect(() => {
+    setProfileName(activeUser.name);
+    setNewPin('');
+    setConfirmDeleteSelf(false);
+    setProfileFeedback(null);
+  }, [activeUser.id, activeUser.name]);
 
   const runImport = async (raw: string) => {
     setFeedback(null);
@@ -115,6 +155,37 @@ export function DataSettingsView({ state, onImportJson }: DataSettingsViewProps)
     e.target.value = '';
   };
 
+  const handleExportJson = async () => {
+    setExporting(true);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/export', { headers: getAuthHeaders() });
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(data.error || 'Impossibile esportare il backup.');
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      const safeName = activeUser.name
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '');
+      a.download = safeName
+        ? `nutripiano-${safeName}.json`
+        : 'nutripiano-piano-dieta.json';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setFeedback({ type: 'err', text: (err as Error).message || 'Errore durante l’esportazione.' });
+    } finally {
+      setExporting(false);
+    }
+  };
+
   const handleCopyPrompt = async () => {
     try {
       await navigator.clipboard.writeText(CHATGPT_PROMPT);
@@ -125,16 +196,219 @@ export function DataSettingsView({ state, onImportJson }: DataSettingsViewProps)
     }
   };
 
+  const handleSaveProfileName = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = profileName.trim();
+    if (!trimmed) {
+      setProfileFeedback({ type: 'err', text: 'Inserisci un nome valido.' });
+      return;
+    }
+    setProfileBusy(true);
+    setProfileFeedback(null);
+    try {
+      await onUpdateProfile({ name: trimmed });
+      setProfileFeedback({ type: 'ok', text: 'Nome del profilo aggiornato.' });
+    } catch (err) {
+      setProfileFeedback({ type: 'err', text: (err as Error).message || 'Impossibile aggiornare il nome.' });
+    } finally {
+      setProfileBusy(false);
+    }
+  };
+
+  const handleSavePin = async () => {
+    const trimmed = newPin.trim();
+    if (trimmed.length < 4) {
+      setProfileFeedback({ type: 'err', text: 'Il PIN deve avere almeno 4 caratteri.' });
+      return;
+    }
+    setProfileBusy(true);
+    setProfileFeedback(null);
+    try {
+      await onUpdateProfile({ pin: trimmed });
+      setNewPin('');
+      setProfileFeedback({ type: 'ok', text: 'PIN di protezione salvato.' });
+    } catch (err) {
+      setProfileFeedback({ type: 'err', text: (err as Error).message || 'Impossibile salvare il PIN.' });
+    } finally {
+      setProfileBusy(false);
+    }
+  };
+
+  const handleRemovePin = async () => {
+    setProfileBusy(true);
+    setProfileFeedback(null);
+    try {
+      await onUpdateProfile({ removePin: true });
+      setNewPin('');
+      setProfileFeedback({ type: 'ok', text: 'PIN rimosso: accesso automatico attivo.' });
+    } catch (err) {
+      setProfileFeedback({ type: 'err', text: (err as Error).message || 'Impossibile rimuovere il PIN.' });
+    } finally {
+      setProfileBusy(false);
+    }
+  };
+
+  const handleDeleteCurrentProfile = async () => {
+    setProfileBusy(true);
+    setProfileFeedback(null);
+    try {
+      await onDeleteProfile(activeUser.id);
+    } catch (err) {
+      setProfileFeedback({ type: 'err', text: (err as Error).message || 'Impossibile eliminare il profilo.' });
+      setConfirmDeleteSelf(false);
+    } finally {
+      setProfileBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div>
         <p className="text-xs text-[#5A655E]">
-          Importazione ChatGPT, backup JSON, PWA e Synology NAS
+          Profili utente, importazione JSON, backup, PWA e Synology NAS
         </p>
         <h1 className="mt-1 text-3xl sm:text-4xl font-semibold tracking-tight text-[#151A17]">
-          Dati e installazione
+          Dati e profili
         </h1>
       </div>
+
+      {/* Multi-user Profile Card */}
+      <section className="rounded-2xl bg-white border border-[#E6E9E6] p-5 sm:p-6 space-y-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <Users className="w-5 h-5 text-[#1F6F4E] mt-0.5 shrink-0" />
+            <div>
+              <h2 className="text-xl font-semibold text-[#151A17]">Profilo attivo e utenti</h2>
+              <p className="mt-1 text-sm text-[#5A655E]">
+                Ogni persona ha il proprio piano dieta, ricette, lista della spesa e misurazioni completamente separati ({users.length} {users.length === 1 ? 'profilo' : 'profili'}).
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={onSwitchUserClick}
+            className="min-h-[44px] px-4 rounded-lg bg-[#EAF3EE] text-[#185A3F] border border-[#BFD6C9] text-sm font-medium hover:bg-[#DDECE4] inline-flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <UserCheck className="w-4 h-4" />
+            <span>Cambia / nuovo utente</span>
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-[#E6E9E6]">
+          <form onSubmit={handleSaveProfileName} className="space-y-2">
+            <span className="text-xs font-medium text-[#5A655E] block">Nome profilo attivo</span>
+            <div className="flex gap-2">
+              <input
+                type="text"
+                maxLength={80}
+                value={profileName}
+                onChange={(e) => setProfileName(e.target.value)}
+                className="flex-1 min-h-[44px] rounded-xl border border-[#DCE1DD] px-3.5 text-sm text-[#151A17] focus:outline-none focus:border-[#1F6F4E]"
+              />
+              <button
+                type="submit"
+                disabled={profileBusy || !profileName.trim() || profileName.trim() === activeUser.name}
+                className="min-h-[44px] px-4 rounded-xl bg-[#151A17] text-white text-sm font-medium hover:bg-[#27302B] disabled:opacity-40 cursor-pointer shrink-0"
+              >
+                Salva
+              </button>
+            </div>
+          </form>
+
+          <div className="space-y-2">
+            <span className="text-xs font-medium text-[#5A655E] flex items-center gap-1.5">
+              {activeUser.hasPin ? (
+                <>
+                  <Lock className="w-3.5 h-3.5 text-[#1F6F4E]" />
+                  <span>PIN attivo (richiesto alla riapertura dell’app)</span>
+                </>
+              ) : (
+                <>
+                  <Unlock className="w-3.5 h-3.5 text-[#5A655E]" />
+                  <span>Nessun PIN (accesso automatico su questo dispositivo)</span>
+                </>
+              )}
+            </span>
+            <div className="flex flex-wrap gap-2">
+              <input
+                type="password"
+                inputMode="numeric"
+                value={newPin}
+                onChange={(e) => setNewPin(e.target.value)}
+                placeholder={activeUser.hasPin ? 'Nuovo PIN (min. 4)' : 'Imposta PIN (opzionale)'}
+                className="flex-1 min-w-[160px] min-h-[44px] rounded-xl border border-[#DCE1DD] px-3.5 text-sm text-[#151A17] focus:outline-none focus:border-[#1F6F4E]"
+              />
+              <button
+                type="button"
+                disabled={profileBusy || newPin.trim().length < 4}
+                onClick={handleSavePin}
+                className="min-h-[44px] px-4 rounded-xl border border-[#DCE1DD] bg-white text-sm font-medium text-[#151A17] hover:bg-[#F1F4F2] disabled:opacity-40 cursor-pointer shrink-0"
+              >
+                {activeUser.hasPin ? 'Aggiorna PIN' : 'Attiva PIN'}
+              </button>
+              {activeUser.hasPin && (
+                <button
+                  type="button"
+                  disabled={profileBusy}
+                  onClick={handleRemovePin}
+                  className="min-h-[44px] px-3.5 rounded-xl border border-[#FECACA] bg-[#FEF2F2] text-sm font-medium text-[#991B1B] hover:bg-[#FEE2E2] disabled:opacity-40 cursor-pointer shrink-0"
+                >
+                  Rimuovi
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {profileFeedback && (
+          <div
+            className={`rounded-xl px-4 py-3 text-sm border ${
+              profileFeedback.type === 'ok'
+                ? 'bg-[#EAF3EE] border-[#BFD6C9] text-[#185A3F]'
+                : 'bg-[#FEF2F2] border-[#FECACA] text-[#991B1B]'
+            }`}
+          >
+            {profileFeedback.text}
+          </div>
+        )}
+
+        {users.length > 1 && (
+          <div className="pt-2 border-t border-[#E6E9E6] flex flex-wrap items-center justify-between gap-3">
+            <p className="text-xs text-[#5A655E]">
+              Vuoi rimuovere definitivamente il profilo «{activeUser.name}» e tutti i suoi dati?
+            </p>
+            {confirmDeleteSelf ? (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={profileBusy}
+                  onClick={handleDeleteCurrentProfile}
+                  className="min-h-[40px] px-3.5 rounded-lg bg-[#DC2626] text-white text-xs font-medium hover:bg-[#B91C1C] cursor-pointer"
+                >
+                  Conferma eliminazione
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteSelf(false)}
+                  className="min-h-[40px] px-3 rounded-lg border border-[#DCE1DD] bg-white text-xs font-medium text-[#151A17] hover:bg-[#F1F4F2] cursor-pointer"
+                >
+                  Annulla
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteSelf(true)}
+                className="min-h-[40px] px-3.5 rounded-lg border border-[#FECACA] bg-white text-xs font-medium text-[#991B1B] hover:bg-[#FEF2F2] inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Elimina questo profilo</span>
+              </button>
+            )}
+          </div>
+        )}
+      </section>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Left: JSON Import */}
@@ -143,7 +417,7 @@ export function DataSettingsView({ state, onImportJson }: DataSettingsViewProps)
             <div>
               <h2 className="text-xl font-semibold text-[#151A17]">Importa piano JSON</h2>
               <p className="mt-1 text-sm text-[#5A655E]">
-                Carica il file esportato da ChatGPT oppure incolla il testo qui sotto. Supporta anche chiavi in inglese o italiano.
+                Carica il file esportato da ChatGPT oppure incolla il testo qui sotto. Verrà salvato nel profilo di <strong>{activeUser.name}</strong>.
               </p>
             </div>
             <input
@@ -197,14 +471,15 @@ export function DataSettingsView({ state, onImportJson }: DataSettingsViewProps)
               {importing ? 'Importazione...' : 'Importa testo JSON'}
             </button>
 
-            <a
-              href="/api/export"
-              download="tavola-piano-dieta.json"
-              className="min-h-[44px] px-4 rounded-lg border border-[#DCE1DD] bg-white text-sm font-medium text-[#151A17] hover:bg-[#F1F4F2] inline-flex items-center gap-2"
+            <button
+              type="button"
+              disabled={exporting}
+              onClick={handleExportJson}
+              className="min-h-[44px] px-4 rounded-lg border border-[#DCE1DD] bg-white text-sm font-medium text-[#151A17] hover:bg-[#F1F4F2] inline-flex items-center gap-2 cursor-pointer disabled:opacity-50"
             >
               <Download className="w-4 h-4 text-[#1F6F4E]" />
-              <span>Esporta backup JSON</span>
-            </a>
+              <span>{exporting ? 'Esportazione...' : 'Esporta backup JSON'}</span>
+            </button>
           </div>
         </section>
 
@@ -213,7 +488,7 @@ export function DataSettingsView({ state, onImportJson }: DataSettingsViewProps)
           <section className="rounded-2xl bg-white border border-[#E6E9E6] p-5 sm:p-6 space-y-3">
             <h2 className="text-xl font-semibold text-[#151A17]">App su cellulare (PWA)</h2>
             <p className="text-sm text-[#5A655E] leading-relaxed">
-              Installa Tavola nella schermata Home di iPhone o Android per consultare pasti, ricette e lista della spesa a schermo intero e anche offline.
+              Installa <strong>NutriPiano</strong> nella schermata Home di iPhone o Android per consultare pasti, ricette e lista della spesa a schermo intero e anche offline.
             </p>
             <div className="pt-1">
               <PWAInstallButton />

@@ -5,11 +5,13 @@ import {
   Database,
   ShoppingBasket,
   TrendingDown,
+  User,
   WifiOff,
 } from 'lucide-react';
 import type {
   ActiveFoodSnapshot,
   AppState,
+  AppUser,
   DietMeal,
   FoodCategory,
   Recipe,
@@ -17,6 +19,13 @@ import type {
   WebRecipeCandidate,
 } from './types/diet.ts';
 import { toDateKey } from './lib/calendar.ts';
+import {
+  ApiError,
+  apiRequest,
+  getStoredUserId,
+  setActiveSession,
+  updateSessionToken,
+} from './lib/apiClient.ts';
 import { useOnlineStatus } from './hooks/usePWAInstall.ts';
 import { DailyPlanView } from './components/DailyPlanView.tsx';
 import { RecipesView } from './components/RecipesView.tsx';
@@ -24,6 +33,7 @@ import { ShoppingListView } from './components/ShoppingListView.tsx';
 import { ProgressView } from './components/ProgressView.tsx';
 import { DataSettingsView } from './components/DataSettingsView.tsx';
 import { PWAInstallButton } from './components/PWAInstallButton.tsx';
+import { UserSelectorScreen } from './components/UserSelectorScreen.tsx';
 
 type TabKey = 'oggi' | 'ricette' | 'spesa' | 'progressi' | 'dati';
 
@@ -35,20 +45,13 @@ const NAV_ITEMS: { key: TabKey; label: string; icon: typeof CalendarDays }[] = [
   { key: 'dati', label: 'Dati', icon: Database },
 ];
 
-async function apiRequest<T>(url: string, options?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json' },
-    ...options,
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error((data as { error?: string }).error || 'Errore di comunicazione con il server.');
-  }
-  return data as T;
-}
-
 export default function App() {
   const [activeTab, setActiveTab] = useState<TabKey>('oggi');
+  const [users, setUsers] = useState<AppUser[]>([]);
+  const [activeUser, setActiveUser] = useState<AppUser | null>(null);
+  const [needsUserPick, setNeedsUserPick] = useState(false);
+  const [initialPinUserId, setInitialPinUserId] = useState<string | null>(null);
+  const [showUserSwitcher, setShowUserSwitcher] = useState(false);
   const [state, setState] = useState<AppState | null>(null);
   const [selectedDateKey, setSelectedDateKey] = useState<string>(() => toDateKey(new Date()));
   const [openedRecipe, setOpenedRecipe] = useState<Recipe | null>(null);
@@ -56,21 +59,158 @@ export default function App() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const isOnline = useOnlineStatus();
 
-  const loadState = useCallback(async () => {
+  const loadStateForActiveUser = useCallback(async () => {
     try {
       setErrorMsg(null);
       const data = await apiRequest<AppState>('/api/state');
       setState(data);
+      if (data.currentUser) {
+        setActiveUser(data.currentUser);
+      }
+      setNeedsUserPick(false);
+      setShowUserSwitcher(false);
     } catch (err) {
+      if (err instanceof ApiError && err.requirePin) {
+        setNeedsUserPick(true);
+        setShowUserSwitcher(false);
+        setInitialPinUserId(getStoredUserId());
+        setState(null);
+        return;
+      }
+      if (err instanceof ApiError && err.userNotFound) {
+        setActiveSession(null, null);
+        setActiveUser(null);
+        setNeedsUserPick(true);
+        setState(null);
+        return;
+      }
       setErrorMsg((err as Error).message || 'Impossibile caricare il piano alimentare.');
-    } finally {
-      setLoading(false);
     }
   }, []);
 
+  const bootstrap = useCallback(async () => {
+    setLoading(true);
+    try {
+      const { users: fetchedUsers } = await apiRequest<{ users: AppUser[] }>('/api/users');
+      setUsers(fetchedUsers);
+
+      const savedId = getStoredUserId();
+      const matched = savedId ? fetchedUsers.find((u) => u.id === savedId) : undefined;
+
+      if (!matched) {
+        setActiveSession(null, null);
+        setActiveUser(null);
+        setState(null);
+        setInitialPinUserId(null);
+        setNeedsUserPick(true);
+        return;
+      }
+
+      if (matched.hasPin) {
+        setActiveSession(matched.id, null);
+        setActiveUser(matched);
+        setState(null);
+        setInitialPinUserId(matched.id);
+        setNeedsUserPick(true);
+        return;
+      }
+
+      setActiveSession(matched.id, null);
+      setActiveUser(matched);
+      await loadStateForActiveUser();
+    } catch (err) {
+      setErrorMsg((err as Error).message || 'Impossibile contattare il server.');
+    } finally {
+      setLoading(false);
+    }
+  }, [loadStateForActiveUser]);
+
   useEffect(() => {
-    loadState();
-  }, [loadState]);
+    bootstrap();
+  }, [bootstrap]);
+
+  const handleSelectUser = async (userId: string, pin?: string) => {
+    const res = await apiRequest<{ user: AppUser; token: string | null }>('/api/users/select', {
+      method: 'POST',
+      body: JSON.stringify({ userId, pin }),
+    });
+    setActiveSession(res.user.id, res.token);
+    setActiveUser(res.user);
+    setOpenedRecipe(null);
+    setSelectedDateKey(toDateKey(new Date()));
+    setActiveTab('oggi');
+    setLoading(true);
+    try {
+      await loadStateForActiveUser();
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleCreateUser = async (input: { name: string; pin?: string; seedSample: boolean }) => {
+    const res = await apiRequest<{ user: AppUser; token: string | null; users: AppUser[] }>(
+      '/api/users',
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      }
+    );
+    setUsers(res.users);
+    setActiveSession(res.user.id, res.token);
+    setActiveUser(res.user);
+    setOpenedRecipe(null);
+    setSelectedDateKey(toDateKey(new Date()));
+    setActiveTab('oggi');
+    setLoading(true);
+    try {
+      await loadStateForActiveUser();
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleUpdateProfile = async (patch: { name?: string; pin?: string; removePin?: boolean }) => {
+    if (!activeUser) return;
+    const res = await apiRequest<{ user: AppUser; token?: string | null; users: AppUser[] }>(
+      `/api/users/${encodeURIComponent(activeUser.id)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(patch),
+      }
+    );
+    setUsers(res.users);
+    setActiveUser(res.user);
+    if (res.token !== undefined) {
+      updateSessionToken(res.token);
+    }
+    setState((prev) => (prev ? { ...prev, currentUser: res.user } : prev));
+  };
+
+  const handleDeleteProfile = async (userId: string) => {
+    const res = await apiRequest<{ users: AppUser[] }>(
+      `/api/users/${encodeURIComponent(userId)}`,
+      { method: 'DELETE' }
+    );
+    setUsers(res.users);
+    setActiveSession(null, null);
+    setActiveUser(null);
+    setState(null);
+    setOpenedRecipe(null);
+    setInitialPinUserId(null);
+    setShowUserSwitcher(false);
+    setNeedsUserPick(true);
+  };
+
+  const handleApiError = (err: unknown) => {
+    if (err instanceof ApiError && err.requirePin) {
+      setNeedsUserPick(true);
+      setInitialPinUserId(activeUser?.id ?? getStoredUserId());
+      setState(null);
+      return;
+    }
+    const msg = (err as Error).message || 'Operazione non riuscita.';
+    setErrorMsg(msg);
+  };
 
   const mutate = async (url: string, options: RequestInit) => {
     try {
@@ -78,8 +218,7 @@ export default function App() {
       const next = await apiRequest<AppState>(url, options);
       setState(next);
     } catch (err) {
-      const msg = (err as Error).message || 'Operazione non riuscita.';
-      setErrorMsg(msg);
+      handleApiError(err);
       throw err;
     }
   };
@@ -343,17 +482,52 @@ export default function App() {
     setActiveTab('ricette');
   };
 
+  const openUserSwitcher = async () => {
+    try {
+      const { users: refreshed } = await apiRequest<{ users: AppUser[] }>('/api/users');
+      setUsers(refreshed);
+    } catch {
+      // keep existing list if offline
+    }
+    setInitialPinUserId(null);
+    setShowUserSwitcher(true);
+  };
+
+  if (loading && !state && !needsUserPick) {
+    return (
+      <div className="min-h-screen bg-[#F7F8F7] flex items-center justify-center p-6">
+        <div className="text-center space-y-2">
+          <p className="font-display text-2xl font-semibold text-[#151A17]">NutriPiano Web</p>
+          <p className="text-sm text-[#5A655E]">Caricamento in corso...</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (needsUserPick || showUserSwitcher) {
+    return (
+      <UserSelectorScreen
+        users={users}
+        initialPinUserId={showUserSwitcher ? null : initialPinUserId}
+        canCancel={showUserSwitcher && Boolean(state && activeUser)}
+        onCancel={() => setShowUserSwitcher(false)}
+        onSelectUser={handleSelectUser}
+        onCreateUser={handleCreateUser}
+      />
+    );
+  }
+
   return (
     <div className="min-h-screen flex flex-col bg-[#F7F8F7] text-[#151A17]">
       {/* Top Bar */}
       <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-[#E6E9E6] pt-safe">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-14 md:h-16 flex items-center justify-between gap-8">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-14 md:h-16 flex items-center justify-between gap-4 sm:gap-8">
           <button
             type="button"
             onClick={() => setActiveTab('oggi')}
-            className="font-display text-xl sm:text-2xl font-semibold tracking-tight text-[#151A17] whitespace-nowrap shrink-0 cursor-pointer"
+            className="font-display text-lg sm:text-2xl font-semibold tracking-tight text-[#151A17] whitespace-nowrap shrink-0 cursor-pointer"
           >
-            Tavola
+            NutriPiano Web
           </button>
 
           <nav className="hidden md:flex items-center gap-7 text-sm font-medium text-[#5A655E]">
@@ -376,7 +550,18 @@ export default function App() {
             })}
           </nav>
 
-          <div className="flex items-center shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
+            {activeUser && (
+              <button
+                type="button"
+                onClick={openUserSwitcher}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#DCE1DD] bg-white px-2.5 sm:px-3 py-2 text-xs sm:text-sm font-medium text-[#151A17] hover:bg-[#F1F4F2] transition-colors cursor-pointer min-h-[40px] max-w-[140px] sm:max-w-[180px]"
+                title="Cambia profilo utente"
+              >
+                <User className="w-4 h-4 text-[#1F6F4E] shrink-0" />
+                <span className="truncate">{activeUser.name}</span>
+              </button>
+            )}
             <div className="md:hidden">
               <PWAInstallButton variant="compact" />
             </div>
@@ -406,7 +591,7 @@ export default function App() {
           </div>
         )}
 
-        {loading || !state ? (
+        {loading || !state || !activeUser ? (
           <div className="space-y-6 animate-pulse">
             <div className="h-10 w-56 rounded-lg bg-[#E6E9E6]" />
             <div className="h-32 w-full rounded-2xl bg-white border border-[#E6E9E6]" />
@@ -451,6 +636,7 @@ export default function App() {
 
             {activeTab === 'spesa' && (
               <ShoppingListView
+                userId={activeUser.id}
                 selectedDateKey={selectedDateKey}
                 items={state.shoppingItems ?? []}
                 onSelectDate={setSelectedDateKey}
@@ -476,7 +662,15 @@ export default function App() {
             )}
 
             {activeTab === 'dati' && (
-              <DataSettingsView state={state} onImportJson={handleImportJson} />
+              <DataSettingsView
+                state={state}
+                users={users}
+                activeUser={activeUser}
+                onImportJson={handleImportJson}
+                onSwitchUserClick={openUserSwitcher}
+                onUpdateProfile={handleUpdateProfile}
+                onDeleteProfile={handleDeleteProfile}
+              />
             )}
           </>
         )}
@@ -485,7 +679,7 @@ export default function App() {
       {/* Quiet Desktop Footer */}
       <footer className="hidden md:block border-t border-[#E6E9E6] bg-white">
         <div className="max-w-7xl mx-auto px-6 lg:px-8 py-5 flex items-center justify-between text-xs text-[#5A655E]">
-          <span>Tavola · Piano alimentare personale</span>
+          <span>NutriPiano Web · Gestione dieta personale</span>
           <button
             type="button"
             onClick={() => setActiveTab('dati')}

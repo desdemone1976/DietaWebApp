@@ -27,6 +27,7 @@ type GroupingMode = 'grouped' | 'flat';
 type SortMode = 'manual' | 'az' | 'za' | 'category' | 'pending';
 
 interface ShoppingListViewProps {
+  userId?: string;
   selectedDateKey: string;
   items: ShoppingListItem[];
   onSelectDate: (dateKey: string) => void;
@@ -55,21 +56,26 @@ const AISLE_ORDER: FoodCategory[] = [
   'Altro',
 ];
 
-const GROUP_PREF_KEY = 'tavola_shopping_grouping';
-const SORT_PREF_KEY = 'tavola_shopping_sort';
+function groupPrefKey(userId: string): string {
+  return `nutripiano_shopping_grouping_${userId}`;
+}
 
-function readStoredGrouping(): GroupingMode {
+function sortPrefKey(userId: string): string {
+  return `nutripiano_shopping_sort_${userId}`;
+}
+
+function readStoredGrouping(userId: string): GroupingMode {
   try {
-    const val = window.localStorage.getItem(GROUP_PREF_KEY);
+    const val = window.localStorage.getItem(groupPrefKey(userId));
     return val === 'flat' ? 'flat' : 'grouped';
   } catch {
     return 'grouped';
   }
 }
 
-function readStoredSort(): SortMode {
+function readStoredSort(userId: string): SortMode {
   try {
-    const val = window.localStorage.getItem(SORT_PREF_KEY);
+    const val = window.localStorage.getItem(sortPrefKey(userId));
     if (val === 'manual' || val === 'az' || val === 'za' || val === 'category' || val === 'pending') {
       return val;
     }
@@ -105,6 +111,7 @@ function sortShoppingList(list: ShoppingListItem[], sortMode: SortMode): Shoppin
 }
 
 export function ShoppingListView({
+  userId = 'default',
   selectedDateKey,
   items,
   onSelectDate,
@@ -118,8 +125,8 @@ export function ShoppingListView({
   onNormalizeItems,
 }: ShoppingListViewProps) {
   const [viewMode, setViewMode] = useState<'all' | 'pending'>('all');
-  const [grouping, setGrouping] = useState<GroupingMode>(() => readStoredGrouping());
-  const [sortMode, setSortMode] = useState<SortMode>(() => readStoredSort());
+  const [grouping, setGrouping] = useState<GroupingMode>(() => readStoredGrouping(userId));
+  const [sortMode, setSortMode] = useState<SortMode>(() => readStoredSort(userId));
   const [newName, setNewName] = useState('');
   const [newQty, setNewQty] = useState('1');
   const [newUnit, setNewUnit] = useState('pz');
@@ -134,20 +141,25 @@ export function ShoppingListView({
   const [dragOverId, setDragOverId] = useState<string | null>(null);
 
   useEffect(() => {
-    try {
-      window.localStorage.setItem(GROUP_PREF_KEY, grouping);
-    } catch {
-      // ignore storage errors
-    }
-  }, [grouping]);
+    setGrouping(readStoredGrouping(userId));
+    setSortMode(readStoredSort(userId));
+  }, [userId]);
 
   useEffect(() => {
     try {
-      window.localStorage.setItem(SORT_PREF_KEY, sortMode);
+      window.localStorage.setItem(groupPrefKey(userId), grouping);
     } catch {
       // ignore storage errors
     }
-  }, [sortMode]);
+  }, [userId, grouping]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(sortPrefKey(userId), sortMode);
+    } catch {
+      // ignore storage errors
+    }
+  }, [userId, sortMode]);
 
   const selectedDate = parseDateKey(selectedDateKey);
   const monday = getMondayOfWeek(selectedDate);

@@ -10,17 +10,24 @@ import {
   addFoodAlternative,
   addMeasurement,
   addShoppingItem,
+  authenticateUser,
   clearShoppingList,
+  createUser,
   deleteCustomShoppingItem,
   deleteMeasurement,
   deleteRecipe,
   deleteShoppingItem,
+  deleteUser,
   generateShoppingListSnapshot,
   getAppState,
+  getUserRecordById,
   hideShoppingItem,
   importDietBundle,
+  isValidUserId,
   linkMealRecipe,
+  listUsers,
   normalizeShoppingListItems,
+  renameUser,
   reorderShoppingItems,
   resetShoppingItemChecks,
   swapFoodAlternative,
@@ -30,6 +37,8 @@ import {
   toggleShoppingItem,
   updateGoalWeight,
   updateRecipeDetails,
+  updateUserPin,
+  verifyUserSession,
 } from './server/db.ts';
 import {
   extractRecipeDetailsFromUrl,
@@ -81,9 +90,180 @@ function inferSourceType(rawType: unknown, sourceUrl?: string): RecipeSourceType
   return 'manual';
 }
 
-app.get('/api/state', async (_req: Request, res: Response) => {
+function extractBearerToken(req: Request): string | undefined {
+  const authHeader = req.header('Authorization');
+  if (authHeader && authHeader.toLowerCase().startsWith('bearer ')) {
+    const tok = authHeader.slice(7).trim();
+    if (tok) return tok;
+  }
+  return undefined;
+}
+
+async function resolveRequestUser(req: Request, res: Response): Promise<string | null> {
+  const rawUserId = req.header('X-User-Id');
+  const candidateId = rawUserId && rawUserId.trim() ? rawUserId.trim() : 'default';
+
+  if (!isValidUserId(candidateId)) {
+    res.status(400).json({ error: 'Identificativo profilo non valido.' });
+    return null;
+  }
+
+  const record = await getUserRecordById(candidateId);
+  if (!record) {
+    res.status(404).json({ error: 'Profilo non trovato.', userNotFound: true });
+    return null;
+  }
+
+  if (record.pinHash) {
+    const token = extractBearerToken(req);
+    const valid = await verifyUserSession(record.id, token);
+    if (!valid) {
+      res.status(401).json({
+        error: 'Inserisci il PIN per accedere a questo profilo.',
+        requirePin: true,
+        userId: record.id,
+      });
+      return null;
+    }
+  }
+
+  return record.id;
+}
+
+// =========================================================================
+// Gestione profili utente
+// =========================================================================
+
+app.get('/api/users', async (_req: Request, res: Response) => {
   try {
-    const state = await getAppState();
+    const users = await listUsers();
+    res.json({ users });
+  } catch (err) {
+    console.error('Errore elenco utenti:', err);
+    res.status(500).json({ error: 'Impossibile caricare i profili utente.' });
+  }
+});
+
+app.post('/api/users', async (req: Request, res: Response) => {
+  try {
+    const name = cleanString(req.body?.name, 100);
+    if (!name) {
+      res.status(400).json({ error: 'Inserisci il nome del profilo.' });
+      return;
+    }
+    const pin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
+    const seedSample = Boolean(req.body?.seedSample);
+    const { user, token } = await createUser({ name, pin: pin || undefined, seedSample });
+    const users = await listUsers();
+    res.status(201).json({ user, token, users });
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message || 'Impossibile creare il profilo.' });
+  }
+});
+
+app.post('/api/users/select', async (req: Request, res: Response) => {
+  try {
+    const userId = cleanString(req.body?.userId, 64);
+    if (!isValidUserId(userId)) {
+      res.status(400).json({ error: 'Profilo non valido.' });
+      return;
+    }
+    const pin = typeof req.body?.pin === 'string' ? req.body.pin : undefined;
+    const { user, token } = await authenticateUser(userId, pin);
+    res.json({ user, token });
+  } catch (err) {
+    const status = (err as { statusCode?: number }).statusCode === 401 ? 401 : 400;
+    res.status(status).json({ error: (err as Error).message || 'Accesso al profilo non riuscito.' });
+  }
+});
+
+app.put('/api/users/:id', async (req: Request, res: Response) => {
+  try {
+    const targetId = cleanString(req.params.id, 64);
+    if (!isValidUserId(targetId)) {
+      res.status(400).json({ error: 'Profilo non valido.' });
+      return;
+    }
+    const record = await getUserRecordById(targetId);
+    if (!record) {
+      res.status(404).json({ error: 'Profilo non trovato.' });
+      return;
+    }
+    if (record.pinHash) {
+      const token = extractBearerToken(req);
+      const valid = await verifyUserSession(targetId, token);
+      if (!valid) {
+        res.status(401).json({ error: 'Sblocca il profilo con il PIN prima di modificarlo.', requirePin: true });
+        return;
+      }
+    }
+
+    let updatedUser = {
+      id: record.id,
+      name: record.name,
+      hasPin: Boolean(record.pinHash),
+      createdAt: record.createdAt,
+    };
+    let nextToken: string | null | undefined;
+
+    if (typeof req.body?.name === 'string' && req.body.name.trim()) {
+      updatedUser = await renameUser(targetId, cleanString(req.body.name, 100));
+    }
+
+    if (req.body?.removePin === true) {
+      const result = await updateUserPin(targetId, null);
+      updatedUser = result.user;
+      nextToken = null;
+    } else if (typeof req.body?.pin === 'string' && req.body.pin.trim()) {
+      const result = await updateUserPin(targetId, req.body.pin.trim());
+      updatedUser = result.user;
+      nextToken = result.token;
+    }
+
+    const users = await listUsers();
+    res.json({ user: updatedUser, token: nextToken, users });
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message || 'Impossibile aggiornare il profilo.' });
+  }
+});
+
+app.delete('/api/users/:id', async (req: Request, res: Response) => {
+  try {
+    const targetId = cleanString(req.params.id, 64);
+    if (!isValidUserId(targetId)) {
+      res.status(400).json({ error: 'Profilo non valido.' });
+      return;
+    }
+    const record = await getUserRecordById(targetId);
+    if (!record) {
+      res.status(404).json({ error: 'Profilo non trovato.' });
+      return;
+    }
+    if (record.pinHash) {
+      const token = extractBearerToken(req);
+      const valid = await verifyUserSession(targetId, token);
+      if (!valid) {
+        res.status(401).json({ error: 'Sblocca il profilo con il PIN prima di eliminarlo.', requirePin: true });
+        return;
+      }
+    }
+    await deleteUser(targetId);
+    const users = await listUsers();
+    res.json({ users });
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message || 'Impossibile eliminare il profilo.' });
+  }
+});
+
+// =========================================================================
+// Stato piano e dati per utente attivo
+// =========================================================================
+
+app.get('/api/state', async (req: Request, res: Response) => {
+  try {
+    const userId = await resolveRequestUser(req, res);
+    if (!userId) return;
+    const state = await getAppState(userId);
     res.json(state);
   } catch (err) {
     console.error('Errore lettura stato:', err);
@@ -93,19 +273,23 @@ app.get('/api/state', async (_req: Request, res: Response) => {
 
 app.post('/api/import', async (req: Request, res: Response) => {
   try {
+    const userId = await resolveRequestUser(req, res);
+    if (!userId) return;
     const bundle = parseDietImportPayload(req.body);
-    const state = await importDietBundle(bundle);
+    const state = await importDietBundle(userId, bundle);
     res.json(state);
   } catch (err) {
     res.status(400).json({ error: (err as Error).message || 'JSON non valido.' });
   }
 });
 
-app.get('/api/export', async (_req: Request, res: Response) => {
+app.get('/api/export', async (req: Request, res: Response) => {
   try {
-    const state = await getAppState();
+    const userId = await resolveRequestUser(req, res);
+    if (!userId) return;
+    const state = await getAppState(userId);
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
-    res.setHeader('Content-Disposition', 'attachment; filename="tavola-piano-dieta.json"');
+    res.setHeader('Content-Disposition', 'attachment; filename="nutripiano-piano-dieta.json"');
     res.send(
       JSON.stringify(
         {
@@ -204,6 +388,8 @@ app.get('/api/schema-sql', (_req: Request, res: Response) => {
 
 app.post('/api/foods/:foodId/swap', async (req: Request, res: Response) => {
   try {
+    const userId = await resolveRequestUser(req, res);
+    if (!userId) return;
     const foodId = cleanString(req.params.foodId, 64);
     const alternativeId = req.body?.alternativeId ? cleanString(req.body.alternativeId, 64) : null;
     const dateKey = cleanString(req.body?.dateKey, 16);
@@ -211,7 +397,7 @@ app.post('/api/foods/:foodId/swap', async (req: Request, res: Response) => {
       res.status(400).json({ error: 'ID alimento mancante.' });
       return;
     }
-    const state = await swapFoodAlternative(foodId, alternativeId, dateKey);
+    const state = await swapFoodAlternative(userId, foodId, alternativeId, dateKey);
     res.json(state);
   } catch (err) {
     res.status(400).json({ error: (err as Error).message || 'Sostituzione non riuscita.' });
@@ -220,6 +406,8 @@ app.post('/api/foods/:foodId/swap', async (req: Request, res: Response) => {
 
 app.post('/api/foods/:foodId/alternatives', async (req: Request, res: Response) => {
   try {
+    const userId = await resolveRequestUser(req, res);
+    if (!userId) return;
     const foodId = cleanString(req.params.foodId, 64);
     const name = cleanString(req.body?.name, 160);
     if (!foodId || !name) {
@@ -236,6 +424,7 @@ app.post('/api/foods/:foodId/alternatives', async (req: Request, res: Response) 
     const activateDateKey = cleanString(req.body?.activateDateKey, 16) || undefined;
 
     const state = await addFoodAlternative(
+      userId,
       foodId,
       {
         name,
@@ -258,9 +447,11 @@ app.post('/api/foods/:foodId/alternatives', async (req: Request, res: Response) 
 
 app.post('/api/meals/:mealId/toggle-done', async (req: Request, res: Response) => {
   try {
+    const userId = await resolveRequestUser(req, res);
+    if (!userId) return;
     const mealId = cleanString(req.params.mealId, 64);
     const dateKey = cleanString(req.body?.dateKey, 16);
-    const state = await toggleMealDone(mealId, dateKey);
+    const state = await toggleMealDone(userId, mealId, dateKey);
     res.json(state);
   } catch (err) {
     console.error('Errore aggiornamento pasto:', err);
@@ -270,6 +461,8 @@ app.post('/api/meals/:mealId/toggle-done', async (req: Request, res: Response) =
 
 app.post('/api/meals/:mealId/recipe', async (req: Request, res: Response) => {
   try {
+    const userId = await resolveRequestUser(req, res);
+    if (!userId) return;
     const mealId = cleanString(req.params.mealId, 64);
     const dateKey = cleanString(req.body?.dateKey, 16);
     const recipeId = req.body?.recipeId ? cleanString(req.body.recipeId, 64) : null;
@@ -277,7 +470,7 @@ app.post('/api/meals/:mealId/recipe', async (req: Request, res: Response) => {
       res.status(400).json({ error: 'ID pasto mancante.' });
       return;
     }
-    const state = await linkMealRecipe(mealId, recipeId, dateKey);
+    const state = await linkMealRecipe(userId, mealId, recipeId, dateKey);
     res.json(state);
   } catch (err) {
     console.error('Errore collegamento ricetta:', err);
@@ -288,6 +481,8 @@ app.post('/api/meals/:mealId/recipe', async (req: Request, res: Response) => {
 // Gemini AI endpoints (server-side only)
 app.post('/api/ai/alternatives', async (req: Request, res: Response) => {
   try {
+    const userId = await resolveRequestUser(req, res);
+    if (!userId) return;
     const foodName = cleanString(req.body?.foodName, 160);
     if (!foodName) {
       res.status(400).json({ error: 'Nome alimento mancante.' });
@@ -312,6 +507,8 @@ app.post('/api/ai/alternatives', async (req: Request, res: Response) => {
 
 app.post('/api/ai/recipe', async (req: Request, res: Response) => {
   try {
+    const userId = await resolveRequestUser(req, res);
+    if (!userId) return;
     const mealId = cleanString(req.body?.mealId, 64);
     const mealType = cleanString(req.body?.mealType, 40) || 'Pranzo';
     const dateKey = cleanString(req.body?.dateKey, 16);
@@ -337,15 +534,15 @@ app.post('/api/ai/recipe', async (req: Request, res: Response) => {
       preference: cleanString(req.body?.preference, 200) || undefined,
     });
 
-    const { recipeId } = await addCustomRecipe({
+    const { recipeId } = await addCustomRecipe(userId, {
       ...generated,
       sourceType: 'ai',
       imageUrl: undefined,
     });
 
     const state = mealId
-      ? await linkMealRecipe(mealId, recipeId, dateKey)
-      : await getAppState();
+      ? await linkMealRecipe(userId, mealId, recipeId, dateKey)
+      : await getAppState(userId);
 
     res.json({ state, recipeId });
   } catch (err) {
@@ -356,6 +553,8 @@ app.post('/api/ai/recipe', async (req: Request, res: Response) => {
 
 app.post('/api/ai/search-recipes', async (req: Request, res: Response) => {
   try {
+    const userId = await resolveRequestUser(req, res);
+    if (!userId) return;
     const query = cleanString(req.body?.query, 240);
     if (!query) {
       res.status(400).json({ error: 'Inserisci gli ingredienti o il piatto da cercare.' });
@@ -375,6 +574,8 @@ app.post('/api/ai/search-recipes', async (req: Request, res: Response) => {
 
 app.post('/api/ai/extract-recipe', async (req: Request, res: Response) => {
   try {
+    const userId = await resolveRequestUser(req, res);
+    if (!userId) return;
     const safeUrl = cleanSafeUrl(req.body?.url);
     if (!safeUrl) {
       res.status(400).json({ error: 'Inserisci un link web o YouTube valido (http/https).' });
@@ -393,13 +594,15 @@ app.post('/api/ai/extract-recipe', async (req: Request, res: Response) => {
 
 app.post('/api/shopping/toggle', async (req: Request, res: Response) => {
   try {
+    const userId = await resolveRequestUser(req, res);
+    if (!userId) return;
     const itemKey = cleanString(req.body?.itemKey, 191);
     const isChecked = Boolean(req.body?.isChecked);
     if (!itemKey) {
       res.status(400).json({ error: 'Chiave prodotto mancante.' });
       return;
     }
-    const state = await toggleShoppingCheck(itemKey, isChecked);
+    const state = await toggleShoppingCheck(userId, itemKey, isChecked);
     res.json(state);
   } catch (err) {
     console.error('Errore spunta spesa:', err);
@@ -409,6 +612,8 @@ app.post('/api/shopping/toggle', async (req: Request, res: Response) => {
 
 app.post('/api/shopping/custom', async (req: Request, res: Response) => {
   try {
+    const userId = await resolveRequestUser(req, res);
+    if (!userId) return;
     const name = cleanString(req.body?.name, 140);
     const quantity = Math.max(0.1, Number(req.body?.quantity) || 1);
     const unit = cleanString(req.body?.unit, 24) || 'pz';
@@ -417,7 +622,7 @@ app.post('/api/shopping/custom', async (req: Request, res: Response) => {
       return;
     }
     const category = inferCategory(name, req.body?.category);
-    const state = await addCustomShoppingItem({ name, quantity, unit, category });
+    const state = await addCustomShoppingItem(userId, { name, quantity, unit, category });
     res.json(state);
   } catch (err) {
     console.error('Errore aggiunta prodotto:', err);
@@ -427,8 +632,10 @@ app.post('/api/shopping/custom', async (req: Request, res: Response) => {
 
 app.post('/api/shopping/custom/:id/toggle', async (req: Request, res: Response) => {
   try {
+    const userId = await resolveRequestUser(req, res);
+    if (!userId) return;
     const id = cleanString(req.params.id, 64);
-    const state = await toggleCustomShoppingItem(id);
+    const state = await toggleCustomShoppingItem(userId, id);
     res.json(state);
   } catch (err) {
     console.error('Errore toggle prodotto:', err);
@@ -438,8 +645,10 @@ app.post('/api/shopping/custom/:id/toggle', async (req: Request, res: Response) 
 
 app.delete('/api/shopping/custom/:id', async (req: Request, res: Response) => {
   try {
+    const userId = await resolveRequestUser(req, res);
+    if (!userId) return;
     const id = cleanString(req.params.id, 64);
-    const state = await deleteCustomShoppingItem(id);
+    const state = await deleteCustomShoppingItem(userId, id);
     res.json(state);
   } catch (err) {
     console.error('Errore eliminazione prodotto:', err);
@@ -447,9 +656,11 @@ app.delete('/api/shopping/custom/:id', async (req: Request, res: Response) => {
   }
 });
 
-app.post('/api/shopping/reset', async (_req: Request, res: Response) => {
+app.post('/api/shopping/reset', async (req: Request, res: Response) => {
   try {
-    const state = await resetShoppingItemChecks();
+    const userId = await resolveRequestUser(req, res);
+    if (!userId) return;
+    const state = await resetShoppingItemChecks(userId);
     res.json(state);
   } catch (err) {
     console.error('Errore reset lista:', err);
@@ -459,12 +670,14 @@ app.post('/api/shopping/reset', async (_req: Request, res: Response) => {
 
 app.post('/api/shopping/hide', async (req: Request, res: Response) => {
   try {
+    const userId = await resolveRequestUser(req, res);
+    if (!userId) return;
     const itemKey = cleanString(req.body?.itemKey, 191);
     if (!itemKey) {
       res.status(400).json({ error: 'Chiave prodotto mancante.' });
       return;
     }
-    const state = await hideShoppingItem(itemKey);
+    const state = await hideShoppingItem(userId, itemKey);
     res.json(state);
   } catch (err) {
     console.error('Errore rimozione prodotto:', err);
@@ -474,10 +687,12 @@ app.post('/api/shopping/hide', async (req: Request, res: Response) => {
 
 app.post('/api/shopping/generate', async (req: Request, res: Response) => {
   try {
+    const userId = await resolveRequestUser(req, res);
+    if (!userId) return;
     const rawKeys = Array.isArray(req.body?.dateKeys)
       ? req.body.dateKeys.map((k: unknown) => cleanString(k, 16)).filter(Boolean)
       : undefined;
-    const state = await generateShoppingListSnapshot(rawKeys);
+    const state = await generateShoppingListSnapshot(userId, rawKeys);
     res.json(state);
   } catch (err) {
     console.error('Errore generazione lista:', err);
@@ -485,9 +700,11 @@ app.post('/api/shopping/generate', async (req: Request, res: Response) => {
   }
 });
 
-app.delete('/api/shopping', async (_req: Request, res: Response) => {
+app.delete('/api/shopping', async (req: Request, res: Response) => {
   try {
-    const state = await clearShoppingList();
+    const userId = await resolveRequestUser(req, res);
+    if (!userId) return;
+    const state = await clearShoppingList(userId);
     res.json(state);
   } catch (err) {
     console.error('Errore cancellazione lista:', err);
@@ -497,6 +714,8 @@ app.delete('/api/shopping', async (_req: Request, res: Response) => {
 
 app.post('/api/shopping/items', async (req: Request, res: Response) => {
   try {
+    const userId = await resolveRequestUser(req, res);
+    if (!userId) return;
     const name = cleanString(req.body?.name, 140);
     const quantity = Math.max(0.1, Number(req.body?.quantity) || 1);
     const unit = cleanString(req.body?.unit, 24) || 'pz';
@@ -506,7 +725,7 @@ app.post('/api/shopping/items', async (req: Request, res: Response) => {
     }
     const category = inferCategory(name, req.body?.category);
     const source = req.body?.source === 'plan' ? 'plan' : 'custom';
-    const state = await addShoppingItem({ name, quantity, unit, category, source });
+    const state = await addShoppingItem(userId, { name, quantity, unit, category, source });
     res.json(state);
   } catch (err) {
     console.error('Errore aggiunta voce spesa:', err);
@@ -516,8 +735,10 @@ app.post('/api/shopping/items', async (req: Request, res: Response) => {
 
 app.post('/api/shopping/items/:id/toggle', async (req: Request, res: Response) => {
   try {
+    const userId = await resolveRequestUser(req, res);
+    if (!userId) return;
     const id = cleanString(req.params.id, 64);
-    const state = await toggleShoppingItem(id);
+    const state = await toggleShoppingItem(userId, id);
     res.json(state);
   } catch (err) {
     console.error('Errore toggle voce spesa:', err);
@@ -527,8 +748,10 @@ app.post('/api/shopping/items/:id/toggle', async (req: Request, res: Response) =
 
 app.delete('/api/shopping/items/:id', async (req: Request, res: Response) => {
   try {
+    const userId = await resolveRequestUser(req, res);
+    if (!userId) return;
     const id = cleanString(req.params.id, 64);
-    const state = await deleteShoppingItem(id);
+    const state = await deleteShoppingItem(userId, id);
     res.json(state);
   } catch (err) {
     console.error('Errore eliminazione voce spesa:', err);
@@ -538,6 +761,8 @@ app.delete('/api/shopping/items/:id', async (req: Request, res: Response) => {
 
 app.post('/api/shopping/reorder', async (req: Request, res: Response) => {
   try {
+    const userId = await resolveRequestUser(req, res);
+    if (!userId) return;
     const orderedIds = Array.isArray(req.body?.orderedIds)
       ? req.body.orderedIds.map((id: unknown) => cleanString(id, 64)).filter(Boolean)
       : [];
@@ -545,7 +770,7 @@ app.post('/api/shopping/reorder', async (req: Request, res: Response) => {
       res.status(400).json({ error: 'Ordine non valido.' });
       return;
     }
-    const state = await reorderShoppingItems(orderedIds);
+    const state = await reorderShoppingItems(userId, orderedIds);
     res.json(state);
   } catch (err) {
     console.error('Errore riordino spesa:', err);
@@ -553,9 +778,11 @@ app.post('/api/shopping/reorder', async (req: Request, res: Response) => {
   }
 });
 
-app.post('/api/shopping/normalize', async (_req: Request, res: Response) => {
+app.post('/api/shopping/normalize', async (req: Request, res: Response) => {
   try {
-    const state = await normalizeShoppingListItems();
+    const userId = await resolveRequestUser(req, res);
+    if (!userId) return;
+    const state = await normalizeShoppingListItems(userId);
     res.json(state);
   } catch (err) {
     console.error('Errore divisione/unione spesa:', err);
@@ -565,6 +792,8 @@ app.post('/api/shopping/normalize', async (_req: Request, res: Response) => {
 
 app.post('/api/measurements', async (req: Request, res: Response) => {
   try {
+    const userId = await resolveRequestUser(req, res);
+    if (!userId) return;
     const weightKg = Number(req.body?.weightKg);
     if (!Number.isFinite(weightKg) || weightKg < 20 || weightKg > 350) {
       res.status(400).json({ error: 'Inserisci un peso valido (20–350 kg).' });
@@ -572,7 +801,7 @@ app.post('/api/measurements', async (req: Request, res: Response) => {
     }
     const rawDate = cleanString(req.body?.recordedOn, 16);
     const recordedOn = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : new Date().toISOString().slice(0, 10);
-    const state = await addMeasurement({
+    const state = await addMeasurement(userId, {
       recordedOn,
       weightKg: Math.round(weightKg * 10) / 10,
       waistCm: cleanOptionalNumber(req.body?.waistCm),
@@ -591,8 +820,10 @@ app.post('/api/measurements', async (req: Request, res: Response) => {
 
 app.delete('/api/measurements/:id', async (req: Request, res: Response) => {
   try {
+    const userId = await resolveRequestUser(req, res);
+    if (!userId) return;
     const id = cleanString(req.params.id, 64);
-    const state = await deleteMeasurement(id);
+    const state = await deleteMeasurement(userId, id);
     res.json(state);
   } catch (err) {
     console.error('Errore eliminazione misura:', err);
@@ -602,8 +833,10 @@ app.delete('/api/measurements/:id', async (req: Request, res: Response) => {
 
 app.put('/api/settings/goal', async (req: Request, res: Response) => {
   try {
+    const userId = await resolveRequestUser(req, res);
+    if (!userId) return;
     const goalWeightKg = cleanOptionalNumber(req.body?.goalWeightKg);
-    const state = await updateGoalWeight(goalWeightKg);
+    const state = await updateGoalWeight(userId, goalWeightKg);
     res.json(state);
   } catch (err) {
     console.error('Errore aggiornamento obiettivo:', err);
@@ -613,6 +846,8 @@ app.put('/api/settings/goal', async (req: Request, res: Response) => {
 
 app.post('/api/recipes', async (req: Request, res: Response) => {
   try {
+    const userId = await resolveRequestUser(req, res);
+    if (!userId) return;
     const title = cleanString(req.body?.title, 160);
     if (!title) {
       res.status(400).json({ error: 'Inserisci il titolo della ricetta.' });
@@ -624,7 +859,7 @@ app.post('/api/recipes', async (req: Request, res: Response) => {
     const sourceUrl = cleanSafeUrl(req.body?.sourceUrl);
     const sourceType = inferSourceType(req.body?.sourceType, sourceUrl);
 
-    const { state, recipeId } = await addCustomRecipe({
+    const { state, recipeId } = await addCustomRecipe(userId, {
       title,
       mealType,
       prepMinutes: Math.max(1, Math.round(Number(req.body?.prepMinutes) || 15)),
@@ -663,7 +898,7 @@ app.post('/api/recipes', async (req: Request, res: Response) => {
     const linkMealId = cleanString(req.body?.linkMealId, 64);
     const linkDateKey = cleanString(req.body?.linkDateKey, 16);
     const finalState = linkMealId
-      ? await linkMealRecipe(linkMealId, recipeId, linkDateKey)
+      ? await linkMealRecipe(userId, linkMealId, recipeId, linkDateKey)
       : state;
 
     res.json({ state: finalState, recipeId });
@@ -675,12 +910,14 @@ app.post('/api/recipes', async (req: Request, res: Response) => {
 
 app.delete('/api/recipes/:id', async (req: Request, res: Response) => {
   try {
+    const userId = await resolveRequestUser(req, res);
+    if (!userId) return;
     const id = cleanString(req.params.id, 64);
     if (!id) {
       res.status(400).json({ error: 'ID ricetta mancante.' });
       return;
     }
-    const state = await deleteRecipe(id);
+    const state = await deleteRecipe(userId, id);
     res.json(state);
   } catch (err) {
     console.error('Errore eliminazione ricetta:', err);
@@ -690,12 +927,14 @@ app.delete('/api/recipes/:id', async (req: Request, res: Response) => {
 
 app.post('/api/recipes/:id/extract', async (req: Request, res: Response) => {
   try {
+    const userId = await resolveRequestUser(req, res);
+    if (!userId) return;
     const id = cleanString(req.params.id, 64);
     if (!id) {
       res.status(400).json({ error: 'ID ricetta mancante.' });
       return;
     }
-    const current = await getAppState();
+    const current = await getAppState(userId);
     const target = current.recipes.find((r) => r.id === id);
     if (!target) {
       res.status(404).json({ error: 'Ricetta non trovata.' });
@@ -707,7 +946,7 @@ app.post('/api/recipes/:id/extract', async (req: Request, res: Response) => {
       return;
     }
     const extracted = await extractRecipeDetailsFromUrl({ url: safeUrl, title: target.title });
-    const state = await updateRecipeDetails(id, {
+    const state = await updateRecipeDetails(userId, id, {
       description: extracted.description || target.description,
       prepMinutes: extracted.prepMinutes ?? target.prepMinutes,
       ingredients: extracted.ingredients.length > 0 ? extracted.ingredients : target.ingredients,
@@ -746,7 +985,7 @@ async function startServer() {
   }
 
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`Tavola attiva su http://localhost:${PORT}`);
+    console.log(`NutriPiano Web attiva su http://localhost:${PORT}`);
   });
 }
 
