@@ -1,7 +1,15 @@
-import { useMemo, useState } from 'react';
-import { ExternalLink, Globe, Search, Sparkles, Unlink, X, Youtube } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { ExternalLink, Globe, Search, Unlink, X, Youtube } from 'lucide-react';
 import type { ActiveFoodSnapshot, DietMeal, Recipe, RecipeSourceType, WebRecipeCandidate } from '../types/diet.ts';
 import { getAuthHeaders } from '../lib/apiClient.ts';
+
+type SearchProviderPref = 'auto' | 'tavily' | 'searxng';
+
+interface SearchStatus {
+  tavilyConfigured: boolean;
+  searxngConfigured: boolean;
+  defaultProvider: SearchProviderPref;
+}
 
 interface MealRecipeModalProps {
   meal: DietMeal;
@@ -12,38 +20,29 @@ interface MealRecipeModalProps {
   dateLabel: string;
   onClose: () => void;
   onLinkRecipe: (mealId: string, recipeId: string | null) => Promise<void>;
-  onGenerateAiRecipe: (params: {
-    mealId: string;
-    mealType: string;
-    dateKey: string;
-    foods: ActiveFoodSnapshot[];
-    preference?: string;
-  }) => Promise<void>;
   onSaveAndLinkWebRecipe: (candidate: WebRecipeCandidate) => Promise<void>;
 }
 
 const SOURCE_LABELS: Record<string, string> = {
   manual: 'Personale',
-  ai: 'AI',
+  ai: 'Salvata',
   web: 'Web',
   youtube: 'YouTube',
 };
+
+const MEAL_FILTER_OPTIONS = ['Tutte', 'Colazione', 'Spuntino', 'Pranzo', 'Merenda', 'Cena'];
 
 export function MealRecipeModal({
   meal,
   activeFoods,
   recipes,
   linkedRecipeId,
-  dateKey,
   dateLabel,
   onClose,
   onLinkRecipe,
-  onGenerateAiRecipe,
   onSaveAndLinkWebRecipe,
 }: MealRecipeModalProps) {
-const MEAL_FILTER_OPTIONS = ['Tutte', 'Colazione', 'Spuntino', 'Pranzo', 'Merenda', 'Cena'];
-
-  const [tab, setTab] = useState<'saved' | 'ai' | 'web'>('saved');
+  const [tab, setTab] = useState<'saved' | 'web'>('saved');
   const [busy, setBusy] = useState(false);
   const [savingUrl, setSavingUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -53,19 +52,35 @@ const MEAL_FILTER_OPTIONS = ['Tutte', 'Colazione', 'Spuntino', 'Pranzo', 'Merend
   const [libMealFilter, setLibMealFilter] = useState('Tutte');
   const [libSourceFilter, setLibSourceFilter] = useState<'all' | RecipeSourceType>('all');
 
-  // AI generation state
-  const [preference, setPreference] = useState('');
-
-  // Web search state
+  // Web search state (Tavily + SearXNG)
   const defaultQuery = activeFoods
     .slice(0, 3)
     .map((f) => f.name)
     .join(' ');
   const [webQuery, setWebQuery] = useState(defaultQuery);
   const [webSourceFilter, setWebSourceFilter] = useState<'all' | 'youtube' | 'web'>('all');
+  const [provider, setProvider] = useState<SearchProviderPref>('auto');
+  const [searchStatus, setSearchStatus] = useState<SearchStatus | null>(null);
   const [webLoading, setWebLoading] = useState(false);
   const [webSummary, setWebSummary] = useState('');
   const [webSources, setWebSources] = useState<WebRecipeCandidate[]>([]);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/search/status', { headers: getAuthHeaders() })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: SearchStatus | null) => {
+        if (!active || !data) return;
+        setSearchStatus(data);
+        setProvider(data.defaultProvider || 'auto');
+      })
+      .catch(() => {
+        // silenzioso se offline
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const filteredRecipes = useMemo(() => {
     const q = libQuery.trim().toLowerCase();
@@ -99,37 +114,19 @@ const MEAL_FILTER_OPTIONS = ['Tutte', 'Colazione', 'Spuntino', 'Pranzo', 'Merend
     }
   };
 
-  const handleGenerateAi = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      await onGenerateAiRecipe({
-        mealId: meal.id,
-        mealType: meal.mealType,
-        dateKey,
-        foods: activeFoods,
-        preference: preference.trim() || undefined,
-      });
-      onClose();
-    } catch (err) {
-      setError((err as Error).message || 'Errore nella creazione ricetta con AI.');
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const handleSearchWeb = async () => {
     if (!webQuery.trim()) return;
     setWebLoading(true);
     setError(null);
     try {
-      const res = await fetch('/api/ai/search-recipes', {
+      const res = await fetch('/api/search/recipes', {
         method: 'POST',
         headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           query: webQuery.trim(),
           mealType: meal.mealType,
           sourceFilter: webSourceFilter,
+          provider,
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -159,6 +156,9 @@ const MEAL_FILTER_OPTIONS = ['Tutte', 'Colazione', 'Spuntino', 'Pranzo', 'Merend
       setSavingUrl(null);
     }
   };
+
+  const noneConfigured =
+    searchStatus !== null && !searchStatus.tavilyConfigured && !searchStatus.searxngConfigured;
 
   return (
     <div
@@ -191,34 +191,24 @@ const MEAL_FILTER_OPTIONS = ['Tutte', 'Colazione', 'Spuntino', 'Pranzo', 'Merend
         </div>
 
         {/* Tabs */}
-        <div className="mt-4 grid grid-cols-3 gap-1 p-1 rounded-xl bg-[#ECEFEB]">
+        <div className="mt-4 grid grid-cols-2 gap-1 p-1 rounded-xl bg-[#ECEFEB]">
           <button
             type="button"
             onClick={() => setTab('saved')}
-            className={`py-2 px-2 text-xs sm:text-sm font-medium rounded-lg cursor-pointer whitespace-nowrap ${
+            className={`py-2 px-3 text-sm font-medium rounded-lg cursor-pointer whitespace-nowrap ${
               tab === 'saved' ? 'bg-white text-[#151A17] shadow-xs' : 'text-[#5A655E]'
             }`}
           >
-            Ricettario
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab('ai')}
-            className={`py-2 px-2 text-xs sm:text-sm font-medium rounded-lg cursor-pointer inline-flex items-center justify-center gap-1.5 whitespace-nowrap ${
-              tab === 'ai' ? 'bg-white text-[#151A17] shadow-xs' : 'text-[#5A655E]'
-            }`}
-          >
-            <Sparkles className="w-3.5 h-3.5 text-[#1F6F4E]" />
-            <span>Crea con AI</span>
+            Ricettario ({recipes.length})
           </button>
           <button
             type="button"
             onClick={() => setTab('web')}
-            className={`py-2 px-2 text-xs sm:text-sm font-medium rounded-lg cursor-pointer inline-flex items-center justify-center gap-1.5 whitespace-nowrap ${
+            className={`py-2 px-3 text-sm font-medium rounded-lg cursor-pointer inline-flex items-center justify-center gap-1.5 whitespace-nowrap ${
               tab === 'web' ? 'bg-white text-[#151A17] shadow-xs' : 'text-[#5A655E]'
             }`}
           >
-            <Globe className="w-3.5 h-3.5 text-[#1F6F4E]" />
+            <Globe className="w-4 h-4 text-[#1F6F4E]" />
             <span>Cerca web</span>
           </button>
         </div>
@@ -279,7 +269,7 @@ const MEAL_FILTER_OPTIONS = ['Tutte', 'Colazione', 'Spuntino', 'Pranzo', 'Merend
                   <option value="manual">Personale</option>
                   <option value="youtube">YouTube</option>
                   <option value="web">Web</option>
-                  <option value="ai">AI</option>
+                  <option value="ai">Altre salvate</option>
                 </select>
               </div>
             </div>
@@ -321,69 +311,62 @@ const MEAL_FILTER_OPTIONS = ['Tutte', 'Colazione', 'Spuntino', 'Pranzo', 'Merend
           </div>
         )}
 
-        {/* TAB 2: Generate with AI */}
-        {tab === 'ai' && (
-          <div className="mt-5 space-y-4">
-            <div className="rounded-xl bg-[#F7F8F7] border border-[#E6E9E6] p-4">
-              <p className="text-xs font-medium text-[#5A655E]">Alimenti attivi in questo pasto</p>
-              <ul className="mt-2 space-y-1 text-sm text-[#151A17]">
-                {activeFoods.map((f, i) => (
-                  <li key={`${f.name}-${i}`} className="flex items-center justify-between gap-3">
-                    <span>{f.name}</span>
-                    <span className="font-mono text-xs tabular-nums text-[#5A655E]">
-                      {f.quantity} {f.unit}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            </div>
-
-            <label className="block space-y-1">
-              <span className="text-xs font-medium text-[#5A655E]">Preferenza preparazione (opzionale)</span>
-              <input
-                value={preference}
-                onChange={(e) => setPreference(e.target.value)}
-                placeholder="Es. pronta in 15 min, in padella, stile schiscetta"
-                className="w-full min-h-[44px] rounded-xl border border-[#DCE1DD] px-3 text-sm focus:outline-none focus:border-[#1F6F4E]"
-              />
-            </label>
-
-            <button
-              type="button"
-              disabled={busy}
-              onClick={handleGenerateAi}
-              className="w-full min-h-[44px] rounded-xl bg-[#1F6F4E] text-white text-sm font-medium hover:bg-[#185A3F] disabled:opacity-50 inline-flex items-center justify-center gap-2 cursor-pointer"
-            >
-              <Sparkles className="w-4 h-4" />
-              <span>{busy ? 'Creo e collego la ricetta...' : 'Crea ricetta con AI e collegala'}</span>
-            </button>
-          </div>
-        )}
-
-        {/* TAB 3: Web Search */}
+        {/* TAB 2: Web Search (Tavily + SearXNG) */}
         {tab === 'web' && (
           <div className="mt-5 space-y-4">
-            <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[#ECEFEB]">
-              {(
-                [
-                  { id: 'all', label: 'Tutte' },
-                  { id: 'youtube', label: 'YouTube' },
-                  { id: 'web', label: 'Siti web' },
-                ] as const
-              ).map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => setWebSourceFilter(opt.id)}
-                  className={`py-1.5 text-xs font-medium rounded-lg cursor-pointer ${
-                    webSourceFilter === opt.id
-                      ? 'bg-white text-[#151A17] shadow-xs'
-                      : 'text-[#5A655E]'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
+            {noneConfigured && (
+              <div className="rounded-xl bg-[#FFFBEB] border border-[#FDE68A] px-4 py-3 text-xs text-[#92400E] leading-relaxed">
+                Per attivare la ricerca web imposta <code className="font-mono">TAVILY_API_KEY</code> e/o{' '}
+                <code className="font-mono">SEARXNG_URL</code> nel file <code className="font-mono">.env</code> sul tuo Synology NAS.
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[#ECEFEB]">
+                {(
+                  [
+                    { id: 'all', label: 'Tutte' },
+                    { id: 'youtube', label: 'YouTube' },
+                    { id: 'web', label: 'Siti web' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setWebSourceFilter(opt.id)}
+                    className={`py-1.5 text-xs font-medium rounded-lg cursor-pointer ${
+                      webSourceFilter === opt.id
+                        ? 'bg-white text-[#151A17] shadow-xs'
+                        : 'text-[#5A655E]'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[#ECEFEB]">
+                {(
+                  [
+                    { id: 'auto', label: 'Auto' },
+                    { id: 'tavily', label: 'Tavily' },
+                    { id: 'searxng', label: 'SearXNG' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setProvider(opt.id)}
+                    className={`py-1.5 text-xs font-medium rounded-lg cursor-pointer ${
+                      provider === opt.id
+                        ? 'bg-white text-[#151A17] shadow-xs'
+                        : 'text-[#5A655E]'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
             </div>
 
             <div className="flex gap-2">
@@ -410,11 +393,11 @@ const MEAL_FILTER_OPTIONS = ['Tutte', 'Colazione', 'Spuntino', 'Pranzo', 'Merend
             </div>
 
             <p className="text-[11px] text-[#5A655E]">
-              Salvando un link, provo automaticamente a estrarre ingredienti e riassunto del procedimento.
+              In modalità <strong>Auto</strong> l’app prova prima Tavily e passa automaticamente a SearXNG in caso di fallback. Salvando un link, estrae automaticamente ingredienti e procedimento dalla pagina (JSON-LD o Tavily Extract).
             </p>
 
             {webSummary && (
-              <div className="rounded-xl bg-[#F7F8F7] border border-[#E6E9E6] p-4 text-sm text-[#151A17] whitespace-pre-line leading-relaxed max-h-48 overflow-y-auto">
+              <div className="rounded-xl bg-[#F7F8F7] border border-[#E6E9E6] px-4 py-2.5 text-xs text-[#5A655E]">
                 {webSummary}
               </div>
             )}
@@ -425,7 +408,7 @@ const MEAL_FILTER_OPTIONS = ['Tutte', 'Colazione', 'Spuntino', 'Pranzo', 'Merend
                 return (
                   <div
                     key={src.url}
-                    className="rounded-xl border border-[#E6E9E6] p-4 flex items-center justify-between gap-3"
+                    className="rounded-xl border border-[#E6E9E6] p-4 flex items-start justify-between gap-3"
                   >
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5 text-xs text-[#5A655E]">
@@ -439,11 +422,16 @@ const MEAL_FILTER_OPTIONS = ['Tutte', 'Colazione', 'Spuntino', 'Pranzo', 'Merend
                       <p className="mt-0.5 text-sm font-semibold text-[#151A17] truncate">
                         {src.title}
                       </p>
+                      {src.snippet && (
+                        <p className="mt-1 text-xs text-[#5A655E] line-clamp-2 leading-relaxed">
+                          {src.snippet}
+                        </p>
+                      )}
                       <a
                         href={src.url}
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="mt-1 inline-flex items-center gap-1 text-xs text-[#1F6F4E] hover:underline"
+                        className="mt-1.5 inline-flex items-center gap-1 text-xs text-[#1F6F4E] hover:underline"
                       >
                         <span>Apri fonte</span>
                         <ExternalLink className="w-3 h-3" />
@@ -456,7 +444,7 @@ const MEAL_FILTER_OPTIONS = ['Tutte', 'Colazione', 'Spuntino', 'Pranzo', 'Merend
                       onClick={() => handleSaveWeb(src)}
                       className="min-h-[40px] px-3.5 rounded-lg bg-[#EAF3EE] text-[#1F6F4E] text-xs font-semibold hover:bg-[#DCEBE3] disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
                     >
-                      {isSavingThis ? 'Estraggo e collego...' : 'Salva e collega'}
+                      {isSavingThis ? 'Estraggo...' : 'Salva e collega'}
                     </button>
                   </div>
                 );

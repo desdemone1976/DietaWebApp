@@ -59,13 +59,6 @@ interface DailyPlanViewProps {
   ) => Promise<void>;
   onToggleMealDone: (dateKey: string, mealId: string) => Promise<void>;
   onLinkMealRecipe: (dateKey: string, mealId: string, recipeId: string | null) => Promise<void>;
-  onGenerateAiRecipe: (params: {
-    mealId: string;
-    mealType: string;
-    dateKey: string;
-    foods: ActiveFoodSnapshot[];
-    preference?: string;
-  }) => Promise<void>;
   onSaveAndLinkWebRecipe: (
     dateKey: string,
     meal: DietMeal,
@@ -88,7 +81,6 @@ export function DailyPlanView({
   onAddAlternative,
   onToggleMealDone,
   onLinkMealRecipe,
-  onGenerateAiRecipe,
   onSaveAndLinkWebRecipe,
   onOpenRecipeInLibrary,
 }: DailyPlanViewProps) {
@@ -443,7 +435,7 @@ export function DailyPlanView({
         />
       )}
 
-      {/* Recipe Link / AI / Web Search Modal */}
+      {/* Recipe Link & Web Search Modal */}
       {linkingMeal && (
         <MealRecipeModal
           meal={linkingMeal}
@@ -454,7 +446,6 @@ export function DailyPlanView({
           dateLabel={fullDateTitle}
           onClose={() => setLinkingMeal(null)}
           onLinkRecipe={(mealId, recipeId) => onLinkMealRecipe(selectedDateKey, mealId, recipeId)}
-          onGenerateAiRecipe={onGenerateAiRecipe}
           onSaveAndLinkWebRecipe={(candidate) =>
             onSaveAndLinkWebRecipe(
               selectedDateKey,

@@ -42,10 +42,11 @@ import {
 } from './server/db.ts';
 import {
   extractRecipeDetailsFromUrl,
-  generateRecipeFromMeal,
+  getSearchStatus,
   searchWebRecipes,
-  suggestFoodAlternatives,
-} from './server/ai.ts';
+} from './server/search.ts';
+import type { SearchProviderPreference } from './server/search.ts';
+import { suggestEquivalentFoods } from './server/foodEquivalents.ts';
 import { inferCategory, parseDietImportPayload } from './server/importParser.ts';
 import type { RecipeSourceType } from './src/types/diet.ts';
 
@@ -478,8 +479,8 @@ app.post('/api/meals/:mealId/recipe', async (req: Request, res: Response) => {
   }
 });
 
-// Gemini AI endpoints (server-side only)
-app.post('/api/ai/alternatives', async (req: Request, res: Response) => {
+// Alternative alimentari equivalenti (calcolo locale su tabelle nutrizionali italiane)
+app.post('/api/foods/suggest-alternatives', async (req: Request, res: Response) => {
   try {
     const userId = await resolveRequestUser(req, res);
     if (!userId) return;
@@ -488,7 +489,7 @@ app.post('/api/ai/alternatives', async (req: Request, res: Response) => {
       res.status(400).json({ error: 'Nome alimento mancante.' });
       return;
     }
-    const suggestions = await suggestFoodAlternatives({
+    const suggestions = suggestEquivalentFoods({
       foodName,
       quantity: Math.max(0.1, Number(req.body?.quantity) || 100),
       unit: cleanString(req.body?.unit, 24) || 'g',
@@ -500,58 +501,20 @@ app.post('/api/ai/alternatives', async (req: Request, res: Response) => {
     });
     res.json({ suggestions });
   } catch (err) {
-    console.error('Errore AI alternative:', err);
-    res.status(500).json({ error: (err as Error).message || 'Impossibile cercare alternative con AI.' });
+    console.error('Errore calcolo equivalenti:', err);
+    res.status(500).json({ error: (err as Error).message || 'Impossibile calcolare alternative equivalenti.' });
   }
 });
 
-app.post('/api/ai/recipe', async (req: Request, res: Response) => {
-  try {
-    const userId = await resolveRequestUser(req, res);
-    if (!userId) return;
-    const mealId = cleanString(req.body?.mealId, 64);
-    const mealType = cleanString(req.body?.mealType, 40) || 'Pranzo';
-    const dateKey = cleanString(req.body?.dateKey, 16);
-    const foodsRaw = Array.isArray(req.body?.foods) ? req.body.foods : [];
-    if (foodsRaw.length === 0) {
-      res.status(400).json({ error: 'Nessun alimento fornito per la ricetta.' });
-      return;
-    }
-
-    const foods = foodsRaw.map((f: Record<string, unknown>) => ({
-      name: cleanString(f?.name, 140),
-      quantity: Math.max(0.1, Number(f?.quantity) || 1),
-      unit: cleanString(f?.unit, 24) || 'g',
-      kcal: Math.max(0, Number(f?.kcal) || 0),
-      protein: Math.max(0, Number(f?.protein) || 0),
-      carbs: Math.max(0, Number(f?.carbs) || 0),
-      fat: Math.max(0, Number(f?.fat) || 0),
-    }));
-
-    const generated = await generateRecipeFromMeal({
-      mealType,
-      foods,
-      preference: cleanString(req.body?.preference, 200) || undefined,
-    });
-
-    const { recipeId } = await addCustomRecipe(userId, {
-      ...generated,
-      sourceType: 'ai',
-      imageUrl: undefined,
-    });
-
-    const state = mealId
-      ? await linkMealRecipe(userId, mealId, recipeId, dateKey)
-      : await getAppState(userId);
-
-    res.json({ state, recipeId });
-  } catch (err) {
-    console.error('Errore AI ricetta:', err);
-    res.status(500).json({ error: (err as Error).message || 'Impossibile creare la ricetta con AI.' });
-  }
+// Stato motori di ricerca (Tavily e SearXNG — senza esporre chiavi API)
+app.get('/api/search/status', async (req: Request, res: Response) => {
+  const userId = await resolveRequestUser(req, res);
+  if (!userId) return;
+  res.json(getSearchStatus());
 });
 
-app.post('/api/ai/search-recipes', async (req: Request, res: Response) => {
+// Ricerca ricette su web e YouTube tramite Tavily / SearXNG (con fallback automatico)
+app.post('/api/search/recipes', async (req: Request, res: Response) => {
   try {
     const userId = await resolveRequestUser(req, res);
     if (!userId) return;
@@ -564,15 +527,19 @@ app.post('/api/ai/search-recipes', async (req: Request, res: Response) => {
     const rawSourceFilter = req.body?.sourceFilter;
     const sourceFilter: 'all' | 'youtube' | 'web' =
       rawSourceFilter === 'youtube' || rawSourceFilter === 'web' ? rawSourceFilter : 'all';
-    const result = await searchWebRecipes({ query, mealType, sourceFilter });
+    const rawProvider = req.body?.provider;
+    const provider: SearchProviderPreference =
+      rawProvider === 'tavily' || rawProvider === 'searxng' ? rawProvider : 'auto';
+    const result = await searchWebRecipes({ query, mealType, sourceFilter, provider });
     res.json(result);
   } catch (err) {
     console.error('Errore ricerca web ricette:', err);
-    res.status(500).json({ error: (err as Error).message || 'Impossibile cercare ricette sul web.' });
+    res.status(502).json({ error: (err as Error).message || 'Impossibile cercare ricette sul web.' });
   }
 });
 
-app.post('/api/ai/extract-recipe', async (req: Request, res: Response) => {
+// Estrazione ingredienti e procedimento (JSON-LD / YouTube oEmbed / Tavily Extract)
+app.post('/api/search/extract-recipe', async (req: Request, res: Response) => {
   try {
     const userId = await resolveRequestUser(req, res);
     if (!userId) return;

@@ -47,7 +47,7 @@ const SOURCE_LABELS: Record<RecipeSourceType, string> = {
   manual: 'Personale',
   web: 'Web',
   youtube: 'YouTube',
-  ai: 'AI',
+  ai: 'Salvata',
 };
 
 function getRecipeCardImage(rec: Recipe): string | undefined {
@@ -207,7 +207,7 @@ export function RecipesView({
     setExtractingForm(true);
     setFormExtractMsg(null);
     try {
-      const res = await fetch('/api/ai/extract-recipe', {
+      const res = await fetch('/api/search/extract-recipe', {
         method: 'POST',
         headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ url, title: formTitle.trim() || undefined }),
@@ -301,7 +301,7 @@ export function RecipesView({
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
           <p className="text-xs text-[#5A655E]">
-            {recipes.length} ricette · personali, dal web, YouTube o create con AI
+            {recipes.length} ricette · personali, dal web e da YouTube
           </p>
           <h1 className="mt-1 text-3xl sm:text-4xl font-semibold tracking-tight text-[#151A17]">
             Ricettario
@@ -348,7 +348,7 @@ export function RecipesView({
             <option value="manual">Personali</option>
             <option value="youtube">YouTube</option>
             <option value="web">Web</option>
-            <option value="ai">Create con AI</option>
+            <option value="ai">Altre salvate</option>
           </select>
         </div>
 

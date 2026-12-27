@@ -6,6 +6,7 @@ import {
   Download,
   FileJson,
   Lock,
+  Search,
   Trash2,
   Unlock,
   Upload,
@@ -117,12 +118,35 @@ export function DataSettingsView({
   const [profileFeedback, setProfileFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [confirmDeleteSelf, setConfirmDeleteSelf] = useState(false);
 
+  const [searchStatus, setSearchStatus] = useState<{
+    tavilyConfigured: boolean;
+    searxngConfigured: boolean;
+    defaultProvider: 'auto' | 'tavily' | 'searxng';
+  } | null>(null);
+
   useEffect(() => {
     setProfileName(activeUser.name);
     setNewPin('');
     setConfirmDeleteSelf(false);
     setProfileFeedback(null);
   }, [activeUser.id, activeUser.name]);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/search/status', { headers: getAuthHeaders() })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (active && data) {
+          setSearchStatus(data);
+        }
+      })
+      .catch(() => {
+        // leave status unknown if offline
+      });
+    return () => {
+      active = false;
+    };
+  }, [activeUser.id]);
 
   const runImport = async (raw: string) => {
     setFeedback(null);
@@ -492,6 +516,74 @@ export function DataSettingsView({
             </p>
             <div className="pt-1">
               <PWAInstallButton />
+            </div>
+          </section>
+
+          <section className="rounded-2xl bg-white border border-[#E6E9E6] p-5 sm:p-6 space-y-4">
+            <div className="flex items-start gap-3">
+              <Search className="w-5 h-5 text-[#1F6F4E] mt-0.5 shrink-0" />
+              <div>
+                <h2 className="text-xl font-semibold text-[#151A17]">
+                  Motori di ricerca (Tavily e SearXNG)
+                </h2>
+                <p className="mt-1 text-sm text-[#5A655E] leading-relaxed">
+                  {searchStatus
+                    ? searchStatus.tavilyConfigured && searchStatus.searxngConfigured
+                      ? `Entrambi configurati. Modalità predefinita: ${
+                          searchStatus.defaultProvider === 'auto'
+                            ? 'Auto (Tavily → SearXNG)'
+                            : searchStatus.defaultProvider === 'tavily'
+                              ? 'Tavily'
+                              : 'SearXNG'
+                        }.`
+                      : searchStatus.tavilyConfigured || searchStatus.searxngConfigured
+                        ? `Attivo: ${searchStatus.tavilyConfigured ? 'Tavily' : 'SearXNG'}. Puoi aggiungere anche il secondo motore nel file .env del NAS.`
+                        : 'Nessun motore configurato su questo server. Imposta SearXNG o Tavily nel file .env per cercare ricette web e YouTube.'
+                    : 'Verifica dello stato dei motori di ricerca in corso...'}
+                </p>
+              </div>
+            </div>
+
+            <div className="divide-y divide-[#E6E9E6] rounded-xl border border-[#E6E9E6] bg-[#F7F8F7] text-sm">
+              <div className="flex items-center justify-between px-4 py-2.5">
+                <span className="font-medium text-[#151A17]">Tavily (API cloud)</span>
+                <span
+                  className={
+                    searchStatus?.tavilyConfigured
+                      ? 'text-xs font-medium text-[#185A3F]'
+                      : 'text-xs text-[#5A655E]'
+                  }
+                >
+                  {searchStatus
+                    ? searchStatus.tavilyConfigured
+                      ? 'Attivo'
+                      : 'Non configurato'
+                    : '—'}
+                </span>
+              </div>
+              <div className="flex items-center justify-between px-4 py-2.5">
+                <span className="font-medium text-[#151A17]">SearXNG (locale sul NAS)</span>
+                <span
+                  className={
+                    searchStatus?.searxngConfigured
+                      ? 'text-xs font-medium text-[#185A3F]'
+                      : 'text-xs text-[#5A655E]'
+                  }
+                >
+                  {searchStatus
+                    ? searchStatus.searxngConfigured
+                      ? 'Attivo'
+                      : 'Non configurato'
+                    : '—'}
+                </span>
+              </div>
+            </div>
+
+            <div className="rounded-xl bg-[#F7F8F7] border border-[#E6E9E6] p-4 font-mono text-xs text-[#151A17] space-y-1">
+              <div>SEARCH_PROVIDER=auto</div>
+              <div>TAVILY_API_KEY=tvly-••••••••</div>
+              <div>SEARXNG_URL=http://searxng:8080</div>
+              <div>SEARXNG_SECRET=••••••••</div>
             </div>
           </section>
 

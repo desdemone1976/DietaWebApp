@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Plus, RotateCcw, Search, Sparkles, X } from 'lucide-react';
+import { Plus, RotateCcw, Search, X } from 'lucide-react';
 import type { DietFood, FoodAlternative } from '../types/diet.ts';
 import { getAuthHeaders } from '../lib/apiClient.ts';
 
@@ -41,7 +41,7 @@ interface FoodSwapModalProps {
 const ORIGIN_LABEL: Record<string, string> = {
   json: 'Piano',
   manual: 'Manuale',
-  ai: 'AI',
+  ai: 'Equivalente',
 };
 
 export function FoodSwapModal({
@@ -88,7 +88,7 @@ export function FoodSwapModal({
     setAiLoading(true);
     setError(null);
     try {
-      const res = await fetch('/api/ai/alternatives', {
+      const res = await fetch('/api/foods/suggest-alternatives', {
         method: 'POST',
         headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
@@ -104,11 +104,11 @@ export function FoodSwapModal({
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error((data as { error?: string }).error || 'Ricerca AI non riuscita.');
+        throw new Error((data as { error?: string }).error || 'Calcolo equivalenti non riuscito.');
       }
       setAiSuggestions((data as { suggestions?: SuggestedAlt[] }).suggestions ?? []);
     } catch (err) {
-      setError((err as Error).message || 'Impossibile cercare alternative con AI.');
+      setError((err as Error).message || 'Impossibile calcolare alternative equivalenti.');
     } finally {
       setAiLoading(false);
     }
@@ -210,8 +210,8 @@ export function FoodSwapModal({
               tab === 'ai' ? 'bg-white text-[#151A17] shadow-xs' : 'text-[#5A655E]'
             }`}
           >
-            <Sparkles className="w-3.5 h-3.5 text-[#1F6F4E]" />
-            <span>Cerca con AI</span>
+            <Search className="w-3.5 h-3.5 text-[#1F6F4E]" />
+            <span>Equivalenti</span>
           </button>
           <button
             type="button"
@@ -304,7 +304,7 @@ export function FoodSwapModal({
 
             {food.alternatives.length === 0 && (
               <p className="text-sm text-[#5A655E] py-4 text-center">
-                Nessuna alternativa ancora salvata. Usa «Cerca con AI» o «Manuale» per aggiungerne una riutilizzabile.
+                Nessuna alternativa ancora salvata. Usa «Equivalenti» o «Manuale» per aggiungerne una riutilizzabile.
               </p>
             )}
           </div>

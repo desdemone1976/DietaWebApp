@@ -5,6 +5,8 @@ services:
     restart: unless-stopped
     ports:
       - "3000:3000"
+    depends_on:
+      - searxng
     environment:
       NODE_ENV: production
       PORT: 3000
@@ -16,7 +18,28 @@ services:
       DB_USER: ${DB_USER}
       DB_PASSWORD: ${DB_PASSWORD}
       DB_NAME: ${DB_NAME:-tavola_dieta}
-      # Chiave opzionale per le funzioni AI (alternative, ricette AI, ricerca web ed estrazione link/video)
-      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      # Motori di ricerca ricette (Tavily + SearXNG self-hosted sul NAS)
+      SEARCH_PROVIDER: ${SEARCH_PROVIDER:-auto}
+      TAVILY_API_KEY: ${TAVILY_API_KEY:-}
+      SEARXNG_URL: ${SEARXNG_URL:-http://searxng:8080}
     volumes:
       - ./data:/app/data
+
+  searxng:
+    image: searxng/searxng:latest
+    container_name: nutripiano-searxng
+    restart: unless-stopped
+    # Esposto solo sulla rete interna Docker (non accessibile da Internet)
+    expose:
+      - "8080"
+    environment:
+      SEARXNG_BASE_URL: http://searxng:8080/
+      SEARXNG_SECRET: ${SEARXNG_SECRET:-cambia-questa-chiave-nel-file-env}
+    volumes:
+      - ./searxng:/etc/searxng:rw
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETGID
+      - SETUID

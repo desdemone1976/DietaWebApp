@@ -1,0 +1,24 @@
+use_default_settings: true
+
+general:
+  instance_name: "NutriPiano SearXNG"
+  debug: false
+
+search:
+  safe_search: 0
+  autocomplete: ""
+  default_lang: "it-IT"
+  # Fondamentale: abilita l'output JSON per permettere a NutriPiano Web di leggere i risultati
+  formats:
+    - html
+    - json
+
+server:
+  port: 8080
+  bind_address: "0.0.0.0"
+  # La chiave viene letta dalla variabile d'ambiente SEARXNG_SECRET nel file .env
+  limiter: false
+  image_proxy: false
+
+ui:
+  default_locale: "it"

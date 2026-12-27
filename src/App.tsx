@@ -260,20 +260,6 @@ export default function App() {
       body: JSON.stringify({ recipeId, dateKey }),
     });
 
-  const handleGenerateAiRecipe = async (params: {
-    mealId: string;
-    mealType: string;
-    dateKey: string;
-    foods: ActiveFoodSnapshot[];
-    preference?: string;
-  }) => {
-    const res = await apiRequest<{ state: AppState }>('/api/ai/recipe', {
-      method: 'POST',
-      body: JSON.stringify(params),
-    });
-    setState(res.state);
-  };
-
   const handleSaveAndLinkWebRecipe = async (
     dateKey: string,
     meal: DietMeal,
@@ -305,7 +291,7 @@ export default function App() {
           ingredients?: { name: string; quantity: number; unit: string }[];
           steps?: string[];
         };
-      }>('/api/ai/extract-recipe', {
+      }>('/api/search/extract-recipe', {
         method: 'POST',
         body: JSON.stringify({ url: candidate.url, title: candidate.title }),
       });
@@ -616,7 +602,6 @@ export default function App() {
                 onAddAlternative={handleAddAlternative}
                 onToggleMealDone={handleToggleMealDone}
                 onLinkMealRecipe={handleLinkMealRecipe}
-                onGenerateAiRecipe={handleGenerateAiRecipe}
                 onSaveAndLinkWebRecipe={handleSaveAndLinkWebRecipe}
                 onOpenRecipeInLibrary={handleOpenRecipeInLibrary}
               />
