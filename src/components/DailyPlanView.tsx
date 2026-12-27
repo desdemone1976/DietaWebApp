@@ -32,6 +32,7 @@ import { isSafeHttpUrl } from '../lib/calendar.ts';
 import { MacroSummary } from './MacroSummary.tsx';
 import { FoodSwapModal } from './FoodSwapModal.tsx';
 import { MealRecipeModal } from './MealRecipeModal.tsx';
+import { WeeklyMealsOverview } from './WeeklyMealsOverview.tsx';
 
 interface DailyPlanViewProps {
   plan: DietPlan;
@@ -84,8 +85,9 @@ export function DailyPlanView({
   onSaveAndLinkWebRecipe,
   onOpenRecipeInLibrary,
 }: DailyPlanViewProps) {
-  const [swappingFood, setSwappingFood] = useState<DietFood | null>(null);
-  const [linkingMeal, setLinkingMeal] = useState<DietMeal | null>(null);
+  const [viewMode, setViewMode] = useState<'day' | 'week'>('day');
+  const [swappingCtx, setSwappingCtx] = useState<{ food: DietFood; dateKey: string } | null>(null);
+  const [linkingCtx, setLinkingCtx] = useState<{ meal: DietMeal; dateKey: string } | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
 
   const selectedDate = parseDateKey(selectedDateKey);
@@ -139,108 +141,170 @@ export function DailyPlanView({
   };
 
   const fullDateTitle = formatFullItalianDate(activeCalendarDay);
+  const getDateTitleForKey = (dateKey: string) => {
+    const matched = weekDays.find((d) => d.dateKey === dateKey);
+    return matched ? formatFullItalianDate(matched) : fullDateTitle;
+  };
 
   return (
     <div className="space-y-6">
-      {/* Header + Week navigation */}
+      {/* Header + View Mode + Week navigation */}
       <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
         <div>
           <p className="text-xs text-[#5A655E]">
             {plan.name}
-            {templateDay.focusNote ? ` · ${templateDay.focusNote}` : ''}
+            {viewMode === 'day' && templateDay.focusNote ? ` · ${templateDay.focusNote}` : ''}
           </p>
           <h1 className="mt-1 text-3xl sm:text-4xl font-semibold tracking-tight text-[#151A17]">
-            {activeCalendarDay.weekdayFull} {activeCalendarDay.dayNumber} {activeCalendarDay.monthShort}
+            {viewMode === 'week'
+              ? 'Settimana · Pranzi e Cene'
+              : `${activeCalendarDay.weekdayFull} ${activeCalendarDay.dayNumber} ${activeCalendarDay.monthShort}`}
           </h1>
           <p className="mt-1 text-xs text-[#5A655E]">
-            {activeCalendarDay.isToday
-              ? 'Oggi · ogni settimana mantiene le proprie sostituzioni'
-              : `Anno ${activeCalendarDay.date.getFullYear()} · ogni settimana mantiene le proprie sostituzioni`}
+            {viewMode === 'week'
+              ? `Vista d’insieme ${formatWeekRange(monday)} · controlla ripetizioni e varianti`
+              : activeCalendarDay.isToday
+                ? 'Oggi · ogni settimana mantiene le proprie sostituzioni'
+                : `Anno ${activeCalendarDay.date.getFullYear()} · ogni settimana mantiene le proprie sostituzioni`}
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => shiftWeek(-1)}
-            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl border border-[#DCE1DD] bg-white text-[#151A17] hover:bg-[#F1F4F2] cursor-pointer"
-            aria-label="Settimana precedente"
+        <div className="flex flex-wrap items-center gap-2.5">
+          {/* Giorno / Settimana Toggle */}
+          <div
+            className="inline-flex items-center p-1 rounded-xl bg-[#ECEFEB]"
+            role="tablist"
+            aria-label="Modalità di visualizzazione"
           >
-            <ChevronLeft className="w-5 h-5" />
-          </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === 'day'}
+              onClick={() => setViewMode('day')}
+              className={`min-h-[36px] px-3.5 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                viewMode === 'day'
+                  ? 'bg-white text-[#151A17] shadow-xs'
+                  : 'text-[#5A655E] hover:text-[#151A17]'
+              }`}
+            >
+              Giorno
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === 'week'}
+              onClick={() => setViewMode('week')}
+              className={`min-h-[36px] px-3.5 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                viewMode === 'week'
+                  ? 'bg-white text-[#151A17] shadow-xs'
+                  : 'text-[#5A655E] hover:text-[#151A17]'
+              }`}
+            >
+              Settimana
+            </button>
+          </div>
 
-          <button
-            type="button"
-            onClick={jumpToToday}
-            className="min-h-[44px] px-4 rounded-xl border border-[#DCE1DD] bg-white text-sm font-medium text-[#151A17] hover:bg-[#F1F4F2] cursor-pointer whitespace-nowrap tabular-nums"
-          >
-            {formatWeekRange(monday)}
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => shiftWeek(-1)}
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl border border-[#DCE1DD] bg-white text-[#151A17] hover:bg-[#F1F4F2] cursor-pointer"
+              aria-label="Settimana precedente"
+            >
+              <ChevronLeft className="w-5 h-5" />
+            </button>
 
-          <button
-            type="button"
-            onClick={() => shiftWeek(1)}
-            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl border border-[#DCE1DD] bg-white text-[#151A17] hover:bg-[#F1F4F2] cursor-pointer"
-            aria-label="Settimana successiva"
-          >
-            <ChevronRight className="w-5 h-5" />
-          </button>
+            <button
+              type="button"
+              onClick={jumpToToday}
+              className="min-h-[44px] px-4 rounded-xl border border-[#DCE1DD] bg-white text-sm font-medium text-[#151A17] hover:bg-[#F1F4F2] cursor-pointer whitespace-nowrap tabular-nums"
+            >
+              {formatWeekRange(monday)}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => shiftWeek(1)}
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl border border-[#DCE1DD] bg-white text-[#151A17] hover:bg-[#F1F4F2] cursor-pointer"
+              aria-label="Settimana successiva"
+            >
+              <ChevronRight className="w-5 h-5" />
+            </button>
+          </div>
         </div>
       </div>
 
-      {/* Calendar Week Strip */}
-      <div
-        className="grid grid-cols-7 gap-1.5 sm:gap-2 p-1.5 rounded-2xl bg-[#ECEFEB]"
-        role="tablist"
-        aria-label="Giorni della settimana con data"
-      >
-        {weekDays.map((d) => {
-          const active = d.dateKey === selectedDateKey;
-          const hasSwaps = Boolean(
-            dateSwaps[d.dateKey] &&
-              Object.values(dateSwaps[d.dateKey]).some((v) => v !== null)
-          );
-          return (
-            <button
-              key={d.dateKey}
-              type="button"
-              role="tab"
-              aria-selected={active}
-              onClick={() => onSelectDate(d.dateKey)}
-              className={`min-h-[60px] rounded-xl flex flex-col items-center justify-center px-1 py-2 transition-colors cursor-pointer ${
-                active
-                  ? 'bg-white text-[#151A17] shadow-xs'
-                  : 'text-[#5A655E] hover:text-[#151A17] hover:bg-white/50'
-              }`}
-            >
-              <span className="text-[11px] font-medium">
-                <span className="sm:hidden">{d.weekdayShort}</span>
-                <span className="hidden sm:inline">{d.weekdayFull}</span>
-              </span>
-              <span
-                className={`mt-0.5 font-mono text-sm sm:text-base font-semibold tabular-nums ${
-                  d.isToday && !active ? 'text-[#1F6F4E]' : ''
-                }`}
-              >
-                {d.dayNumber}
-              </span>
-              <span className="text-[10px] text-[#5A655E] leading-none mt-0.5">
-                {d.monthShort}
-                {hasSwaps ? ' *' : ''}
-              </span>
-            </button>
-          );
-        })}
-      </div>
+      {viewMode === 'week' ? (
+        <WeeklyMealsOverview
+          weekDays={weekDays}
+          days={days}
+          recipes={recipes}
+          dateSwaps={dateSwaps}
+          dateMealsDone={dateMealsDone}
+          dateMealRecipes={dateMealRecipes}
+          onOpenDay={(dateKey) => {
+            onSelectDate(dateKey);
+            setViewMode('day');
+          }}
+          onSwapFood={(dateKey, food) => setSwappingCtx({ food, dateKey })}
+          onLinkMealRecipe={(dateKey, meal) => setLinkingCtx({ meal, dateKey })}
+          onOpenRecipeInLibrary={onOpenRecipeInLibrary}
+        />
+      ) : (
+        <>
+          {/* Calendar Week Strip */}
+          <div
+            className="grid grid-cols-7 gap-1.5 sm:gap-2 p-1.5 rounded-2xl bg-[#ECEFEB]"
+            role="tablist"
+            aria-label="Giorni della settimana con data"
+          >
+            {weekDays.map((d) => {
+              const active = d.dateKey === selectedDateKey;
+              const hasSwaps = Boolean(
+                dateSwaps[d.dateKey] &&
+                  Object.values(dateSwaps[d.dateKey]).some((v) => v !== null)
+              );
+              return (
+                <button
+                  key={d.dateKey}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => onSelectDate(d.dateKey)}
+                  className={`min-h-[60px] rounded-xl flex flex-col items-center justify-center px-1 py-2 transition-colors cursor-pointer ${
+                    active
+                      ? 'bg-white text-[#151A17] shadow-xs'
+                      : 'text-[#5A655E] hover:text-[#151A17] hover:bg-white/50'
+                  }`}
+                >
+                  <span className="text-[11px] font-medium">
+                    <span className="sm:hidden">{d.weekdayShort}</span>
+                    <span className="hidden sm:inline">{d.weekdayFull}</span>
+                  </span>
+                  <span
+                    className={`mt-0.5 font-mono text-sm sm:text-base font-semibold tabular-nums ${
+                      d.isToday && !active ? 'text-[#1F6F4E]' : ''
+                    }`}
+                  >
+                    {d.dayNumber}
+                  </span>
+                  <span className="text-[10px] text-[#5A655E] leading-none mt-0.5">
+                    {d.monthShort}
+                    {hasSwaps ? ' *' : ''}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
 
-      {/* Macro Summary */}
-      <MacroSummary
-        plan={plan}
-        dayTotals={dayTotals}
-        consumedTotals={consumedTotals}
-        doneCount={doneCount}
-        totalMeals={templateDay.meals.length}
-      />
+          {/* Macro Summary */}
+          <MacroSummary
+            plan={plan}
+            dayTotals={dayTotals}
+            consumedTotals={consumedTotals}
+            doneCount={doneCount}
+            totalMeals={templateDay.meals.length}
+          />
 
       {/* Clean Photo-Free Meal Cards */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
@@ -367,7 +431,7 @@ export function DailyPlanView({
 
                       <button
                         type="button"
-                        onClick={() => setSwappingFood(food)}
+                        onClick={() => setSwappingCtx({ food, dateKey: selectedDateKey })}
                         className="min-h-[40px] px-3 rounded-lg border border-[#E0E4E1] bg-white text-xs font-medium text-[#151A17] hover:bg-[#F1F4F2] inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                       >
                         <ArrowLeftRight className="w-3.5 h-3.5 text-[#1F6F4E]" />
@@ -410,7 +474,7 @@ export function DailyPlanView({
 
                 <button
                   type="button"
-                  onClick={() => setLinkingMeal(meal)}
+                  onClick={() => setLinkingCtx({ meal, dateKey: selectedDateKey })}
                   className="min-h-[38px] px-3 rounded-lg border border-[#DCE1DD] bg-white text-xs font-medium text-[#151A17] hover:bg-[#F1F4F2] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <Link2 className="w-3.5 h-3.5 text-[#1F6F4E]" />
@@ -421,36 +485,44 @@ export function DailyPlanView({
           );
         })}
       </div>
+        </>
+      )}
 
       {/* Swap Modal */}
-      {swappingFood && (
+      {swappingCtx && (
         <FoodSwapModal
-          food={swappingFood}
-          activeAlternativeId={getActiveFood(swappingFood, swapsForDate).activeAlternativeId}
-          dateLabel={fullDateTitle}
-          dateKey={selectedDateKey}
-          onClose={() => setSwappingFood(null)}
-          onSelectAlternative={(foodId, altId) => onSwapFood(selectedDateKey, foodId, altId)}
+          food={swappingCtx.food}
+          activeAlternativeId={
+            getActiveFood(swappingCtx.food, dateSwaps[swappingCtx.dateKey] ?? {}).activeAlternativeId
+          }
+          dateLabel={getDateTitleForKey(swappingCtx.dateKey)}
+          dateKey={swappingCtx.dateKey}
+          onClose={() => setSwappingCtx(null)}
+          onSelectAlternative={(foodId, altId) => onSwapFood(swappingCtx.dateKey, foodId, altId)}
           onAddAlternative={onAddAlternative}
         />
       )}
 
       {/* Recipe Link & Web Search Modal */}
-      {linkingMeal && (
+      {linkingCtx && (
         <MealRecipeModal
-          meal={linkingMeal}
-          activeFoods={linkingMeal.foods.map((f) => getActiveFood(f, swapsForDate))}
+          meal={linkingCtx.meal}
+          activeFoods={linkingCtx.meal.foods.map((f) =>
+            getActiveFood(f, dateSwaps[linkingCtx.dateKey] ?? {})
+          )}
           recipes={recipes}
-          linkedRecipeId={recipeLinksForDate[linkingMeal.id] ?? null}
-          dateKey={selectedDateKey}
-          dateLabel={fullDateTitle}
-          onClose={() => setLinkingMeal(null)}
-          onLinkRecipe={(mealId, recipeId) => onLinkMealRecipe(selectedDateKey, mealId, recipeId)}
+          linkedRecipeId={(dateMealRecipes[linkingCtx.dateKey] ?? {})[linkingCtx.meal.id] ?? null}
+          dateKey={linkingCtx.dateKey}
+          dateLabel={getDateTitleForKey(linkingCtx.dateKey)}
+          onClose={() => setLinkingCtx(null)}
+          onLinkRecipe={(mealId, recipeId) => onLinkMealRecipe(linkingCtx.dateKey, mealId, recipeId)}
           onSaveAndLinkWebRecipe={(candidate) =>
             onSaveAndLinkWebRecipe(
-              selectedDateKey,
-              linkingMeal,
-              linkingMeal.foods.map((f) => getActiveFood(f, swapsForDate)),
+              linkingCtx.dateKey,
+              linkingCtx.meal,
+              linkingCtx.meal.foods.map((f) =>
+                getActiveFood(f, dateSwaps[linkingCtx.dateKey] ?? {})
+              ),
               candidate
             )
           }
